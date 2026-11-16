@@ -16,3 +16,46 @@ A two-player, console-based Tic-Tac-Toe game played over TCP. One server hosts t
 |---|---|
 | Concurrency Architecture Document (thread-per-client model, connection lifecycle, `threading.Lock` strategy, score synchronization) | [`docs/concurrency_design.md`](docs/concurrency_design.md) |
 | State & Score Broadcast Sequence Diagrams (Mermaid `sequenceDiagram`, embedded) | [`docs/concurrency_design.md` §5–§6](docs/concurrency_design.md#5-client-state--turn-synchronization) |
+
+## Sprint 3: Socket Coding & Application Implementation
+
+| Deliverable | File |
+|---|---|
+| Source code | [`server.py`](server.py), [`client.py`](client.py), and the modules below |
+| Intermediate gameplay execution log (two clients, server, multi-turn game on localhost) | [`docs/sprint3_execution_log.md`](docs/sprint3_execution_log.md) |
+
+### Running the game
+
+Requires Python 3.8 or newer and only the standard library, so there is nothing to install.
+
+Start the server. It listens on all interfaces (`0.0.0.0`):
+
+```bash
+python3 server.py -p 5457
+```
+
+Then start one client in each of two other terminals:
+
+```bash
+python3 client.py -i localhost -p 5457
+```
+
+On the CML network (Sprint 4), give the server's DNS name instead, for example `-i server.lira.edu`. Each player enters a name, then moves by typing `row col` (for example `1 2`; rows and columns are 0-2). `board` redraws the board, `help` lists the commands, and `quit` leaves the game. Run either program with `-h` for usage. `python3 server.py -p 5457 -v` also logs every raw JSON frame.
+
+### Source files
+
+| File | Responsibility |
+|---|---|
+| [`server.py`](server.py) | CLI (`-h`, `-p`), accept loop on `0.0.0.0`, one session thread per client, and the `Room`: all game state and the FSM (transitions T1-T21) behind one `threading.Lock` |
+| [`client.py`](client.py) | CLI (`-h`, `-i`, `-p`), DNS lookup with graceful `socket.gaierror` handling, registration, board and score display, and player input |
+| [`framing.py`](framing.py) | Newline-delimited JSON framing: `encode_frame()` and `FrameReader` (handles coalescing and fragmentation) |
+| [`protocol.py`](protocol.py) | Protocol constants, one builder per message type, and message validation with the blueprint error codes |
+| [`game.py`](game.py) | Tic-Tac-Toe rules: empty board, bounds check, win detection |
+| [`cli.py`](cli.py) | Shared command-line helpers: port range check (1024-65535) and usage errors |
+| [`tests/`](tests/) | Automated tests (`unittest`): protocol conformance against the blueprint, server integration over real TCP sockets, client display, and both programs run as real processes |
+
+### Tests
+
+```bash
+python3 -m unittest -v
+```

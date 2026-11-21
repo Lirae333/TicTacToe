@@ -59,3 +59,11 @@ On the CML network (Sprint 4), give the server's DNS name instead, for example `
 ```bash
 python3 -m unittest -v
 ```
+
+## Sprint 4: CML 1-Router Network Topology & Infrastructure Deployment
+
+| Deliverable | File |
+|---|---|
+| CML topology export | [`sprint_4_topology.yaml`](sprint_4_topology.yaml) |
+| Wireshark DNS capture | [`sprint_4_dns_lookup.pcap`](sprint_4_dns_lookup.pcap) |
+| Network verification report | [`sprint_4_network_report.md`](sprint_4_network_report.md) |

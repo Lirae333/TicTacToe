@@ -1,16 +1,29 @@
 """client.py and server.py run as real processes: CLI and end to end."""
 from __future__ import annotations
 
+import os
 import pathlib
 import signal
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import unittest
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
+_TMP = tempfile.TemporaryDirectory()
+
+
+def setUpModule():
+    """Child client processes keep session tokens in a temp file."""
+    os.environ["TICTACTOE_SESSION_FILE"] = os.path.join(_TMP.name, "s.json")
+
+
+def tearDownModule():
+    os.environ.pop("TICTACTOE_SESSION_FILE", None)
+    _TMP.cleanup()
 
 
 def run(script: str, *args: str, input_text: str | None = None,

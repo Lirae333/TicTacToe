@@ -1,4 +1,4 @@
-"""Expected wire data, read straight from docs/protocol_blueprint.md.
+"""Expected wire data, read straight from sprint_1_protocol.md.
 
 The conformance tests compare the code with the blueprint document itself,
 so expected values never come from the code under test.
@@ -10,7 +10,7 @@ import pathlib
 import re
 
 BLUEPRINT = (pathlib.Path(__file__).resolve().parent.parent
-             / "docs" / "protocol_blueprint.md")
+             / "sprint_1_protocol.md")
 
 # Transcript lines such as  "C1 → S     {...}"  or  "S → C1,C2  {...}".
 _TRANSCRIPT_LINE = re.compile(r"^(C\d|S) → (S|C\d(?:,C\d)*) +(\{.*\})$")

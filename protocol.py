@@ -1,6 +1,6 @@
 """Message schemas: constants, builders, and validators.
 
-Implements protocol blueprint sections 3-5 (docs/protocol_blueprint.md).
+Implements protocol blueprint sections 3-5 (sprint_1_protocol.md).
 
 Serialization
     One build_*() function per message type.  Each returns a plain dict
@@ -25,13 +25,14 @@ DEFAULT_PORT = 5457           # port used in examples and the CML deployment
 SERVER_ID = "SERVER"          # player_id of every server -> client message
 TURN_TIMEOUT_S = 60           # seconds the active player has to move
 NEXT_GAME_DELAY_S = 5         # pause between GAME_OVER and next GAME_START
+RECONNECT_GRACE_S = 60        # how long a dropped player's seat is held
 MAX_TEXT_LEN = 128            # longest allowed "message" / "reason" text
 EMPTY = "-"                   # an empty board cell
 ROLES = ("PLAYER_1", "PLAYER_2")
 SYMBOLS = {"PLAYER_1": "X", "PLAYER_2": "O"}
 CLIENT_MSG_TYPES = ("CONNECT", "MOVE", "DISCONNECT")
 SERVER_MSG_TYPES = ("LOBBY_WAIT", "GAME_START", "STATE_UPDATE", "ERROR",
-                    "GAME_OVER")
+                    "GAME_OVER", "STATE_RESUME")
 RESULTS = ("WIN", "DRAW", "FORFEIT")
 FORFEIT_REASONS = ("DISCONNECT", "CONNECTION_LOST", "TIMEOUT")
 
@@ -51,17 +52,25 @@ ERROR_CODES = {
     "UNEXPECTED_MESSAGE": False,
     "TURN_TIMEOUT": True,
     "SERVER_SHUTDOWN": True,
+    "RECONNECT_DENIED": True,
 }
 
 # PLAYER_ID_PATTERN ^[A-Za-z0-9_-]{1,16}$, always used with fullmatch():
 # re.match() with "$" would also accept a trailing newline ("Alice\n"),
 # which blueprint section 2.5 forbids.
 _ALIAS_RE = re.compile(r"[A-Za-z0-9_-]{1,16}")
+# SESSION_TOKEN_PATTERN ^[A-Za-z0-9_-]{16,64}$ (blueprint section 4.1).
+_TOKEN_RE = re.compile(r"[A-Za-z0-9_-]{16,64}")
 
 
 def now() -> int:
     """Current Unix time in whole seconds (the envelope "timestamp")."""
     return int(time.time())
+
+
+def is_valid_token(token: object) -> bool:
+    """True if token is a well-formed session_token (blueprint 4.1)."""
+    return isinstance(token, str) and _TOKEN_RE.fullmatch(token) is not None
 
 
 def is_valid_alias(alias: object) -> bool:
@@ -83,9 +92,17 @@ def make_envelope(msg_type: str, player_id: str, payload: dict | None,
     return msg
 
 
-def build_connect(player_id: str, *, ts: int | None = None) -> dict:
-    """CONNECT (4.1): the alias travels in the envelope; no payload."""
-    return make_envelope("CONNECT", player_id, None, ts=ts)
+def build_connect(player_id: str, session_token: str | None = None,
+                  *, ts: int | None = None) -> dict:
+    """CONNECT (4.1): the alias travels in the envelope.
+
+    The optional payload carries the client's secret session_token.  The
+    server binds it to the seat, and only a CONNECT presenting the same
+    token can later take that seat back after a drop (section 7.7).
+    """
+    payload = ({"session_token": session_token}
+               if session_token is not None else None)
+    return make_envelope("CONNECT", player_id, payload, ts=ts)
 
 
 def build_lobby_wait(message: str, *, ts: int | None = None) -> dict:
@@ -121,11 +138,16 @@ def build_move(player_id: str, row: int, col: int,
 def build_state_update(board: list, current_turn: str | None,
                        move_number: int, last_move: dict | None,
                        scores: dict, draws: int,
-                       *, ts: int | None = None) -> dict:
+                       *, waiting_for: str | None = None,
+                       reconnect_in_s: int | None = None,
+                       message: str | None = None,
+                       ts: int | None = None) -> dict:
     """STATE_UPDATE (4.5): full board, active turn, and scores.
 
     The board, last move, and scores are copied, so the message is a
-    snapshot that later changes to the room cannot alter.
+    snapshot that later changes to the room cannot alter.  When the game
+    is paused because a player dropped (4.5.1), the three optional fields
+    waiting_for, reconnect_in_s, and message are added.
     """
     payload = {
         "board": [list(row) for row in board],
@@ -135,7 +157,44 @@ def build_state_update(board: list, current_turn: str | None,
         "scores": dict(scores),
         "draws": draws,
     }
+    if waiting_for is not None:
+        payload["waiting_for"] = waiting_for
+        payload["reconnect_in_s"] = reconnect_in_s
+        payload["message"] = message
     return make_envelope("STATE_UPDATE", SERVER_ID, payload, ts=ts)
+
+
+def build_state_resume(game_number: int, your_role: str, player_1: str,
+                       player_2: str, board: list, current_turn: str | None,
+                       move_number: int, last_move: dict | None,
+                       scores: dict, draws: int, turn_timeout_s: int,
+                       resumed_player: str,
+                       *, ts: int | None = None) -> dict:
+    """STATE_RESUME (4.9): a dropped player is back; the game continues.
+
+    Sent to both players.  It carries everything GAME_START and
+    STATE_UPDATE carry, so a client that lost all its state can redraw the
+    game from this one message.
+    """
+    payload = {
+        "game_number": game_number,
+        "your_role": your_role,
+        "players": {
+            "PLAYER_1": {"player_id": player_1, "symbol": "X"},
+            "PLAYER_2": {"player_id": player_2, "symbol": "O"},
+        },
+        "board": [list(row) for row in board],
+        "current_turn": current_turn,
+        "move_number": move_number,
+        "last_move": dict(last_move) if last_move is not None else None,
+        "scores": dict(scores),
+        "draws": draws,
+        "turn_timeout_s": turn_timeout_s,
+        "resumed_player": resumed_player,
+        "message": f"{resumed_player} reconnected. "
+                   f"Game {game_number} resumes.",
+    }
+    return make_envelope("STATE_RESUME", SERVER_ID, payload, ts=ts)
 
 
 def build_error(code: str, message: str, ref_msg_type: str | None,
@@ -248,7 +307,14 @@ def validate_payload(msg: dict) -> dict:
     """
     payload = msg.get("payload", {})
     ref = _ref(msg)
-    if msg["msg_type"] == "MOVE":
+    if msg["msg_type"] == "CONNECT":
+        token = payload.get("session_token")
+        if token is not None and not is_valid_token(token):
+            raise ProtocolError(
+                "INVALID_FIELD",
+                "payload.session_token must be 16-64 letters, digits, _ "
+                "or -.", ref)
+    elif msg["msg_type"] == "MOVE":
         for field in ("row", "col"):
             if type(payload.get(field)) is not int:   # bool is rejected
                 raise ProtocolError(
@@ -352,6 +418,25 @@ _SERVER_PAYLOAD_RULES = {
                   ("scores", _is_scores),
                   ("draws", _is_int),
                   ("next_game_in_s", _optional(_is_int))),
+    "STATE_RESUME": (("game_number", _is_int),
+                     ("your_role", _one_of(ROLES)),
+                     ("players", _is_players),
+                     ("board", _is_board),
+                     ("current_turn", _optional(_is_str)),
+                     ("move_number", _is_int),
+                     ("last_move", _optional(_is_last_move)),
+                     ("scores", _is_scores),
+                     ("draws", _is_int),
+                     ("turn_timeout_s", _is_int),
+                     ("resumed_player", _is_str),
+                     ("message", _is_str)),
+}
+
+# Optional payload fields: checked only when present.
+_SERVER_OPTIONAL_RULES = {
+    "STATE_UPDATE": (("waiting_for", _is_str),
+                     ("reconnect_in_s", _is_int),
+                     ("message", _is_str)),
 }
 
 
@@ -377,6 +462,11 @@ def validate_server_message(msg: dict) -> dict:
             raise ProtocolError(
                 "INVALID_FIELD",
                 f"{msg_type} payload.{field} is missing or invalid.", ref)
+    for field, check in _SERVER_OPTIONAL_RULES.get(msg_type, ()):
+        if field in payload and not check(payload[field]):
+            raise ProtocolError(
+                "INVALID_FIELD", f"{msg_type} payload.{field} is invalid.",
+                ref)
     return payload
 
 
@@ -384,8 +474,9 @@ def summarize(msg: dict) -> str:
     """One-line, human-readable description of a message (for logs)."""
     msg_type = msg.get("msg_type")
     p = msg.get("payload") or {}
-    if msg_type == "CONNECT":
-        return f"CONNECT (player_id {msg.get('player_id')})"
+    if msg_type == "CONNECT":              # never log the secret token
+        has_token = ", session token" if p.get("session_token") else ""
+        return f"CONNECT (player_id {msg.get('player_id')}{has_token})"
     if msg_type == "MOVE":
         return f"MOVE ({p.get('row')},{p.get('col')})"
     if msg_type == "DISCONNECT":
@@ -395,8 +486,18 @@ def summarize(msg: dict) -> str:
     if msg_type == "GAME_START":
         return (f"GAME_START (game {p.get('game_number')}, "
                 f"{p.get('your_role')}, first turn {p.get('first_turn')})")
+    if msg_type == "STATE_UPDATE" and p.get("waiting_for") is not None:
+        return (f"STATE_UPDATE (PAUSED: {p.get('message')} | "
+                f"move {p.get('move_number')}, turn {p.get('current_turn')}, "
+                f"scores {p.get('scores')}, draws {p.get('draws')})")
     if msg_type == "STATE_UPDATE":
         return (f"STATE_UPDATE (move {p.get('move_number')}, "
+                f"turn {p.get('current_turn')}, scores {p.get('scores')}, "
+                f"draws {p.get('draws')})")
+    if msg_type == "STATE_RESUME":
+        return (f"STATE_RESUME (game {p.get('game_number')}, "
+                f"{p.get('your_role')}, {p.get('resumed_player')} is back, "
+                f"move {p.get('move_number')}, "
                 f"turn {p.get('current_turn')}, scores {p.get('scores')}, "
                 f"draws {p.get('draws')})")
     if msg_type == "ERROR":

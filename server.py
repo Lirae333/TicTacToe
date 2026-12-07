@@ -2,23 +2,36 @@
 
 Usage:  python3 server.py -p <port>        (listens on 0.0.0.0:<port>)
 
-Architecture (docs/concurrency_design.md):
+Architecture (sprint_2_concurrency.md):
   * Main thread     accept loop; starts one session thread per client
                     socket and goes straight back to accept().
   * Session thread  blocking recv() loop for one socket.  FrameReader turns
                     the byte stream into frames, and each complete frame is
                     handed to the Room (FSM spec section 5.5).
-  * Timer threads   turn timeout and next-game delay (threading.Timer).
+  * Timer threads   turn timeout, next-game delay, and reconnect grace
+                    period (threading.Timer).
   * Room            all shared game state plus the FSM of
-                    docs/fsm_specification.md (transitions T1-T21), guarded
-                    by ONE threading.Lock.  Every public Room method is one
+                    sprint_1_fsm.md (transitions T1-T25), guarded by ONE
+                    threading.Lock.  Every public Room method is one
                     critical section; private _methods expect the caller to
                     hold the lock already.
+
+Stateful reconnection (Sprint 5): when a player's connection drops in the
+middle of a game (TCP reset, EOF without DISCONNECT, or a failed send), the
+game is NOT ended.  The player is marked TEMPORARILY_DISCONNECTED, the board,
+scores, and turn stay in memory, and the opponent is told the game is
+paused.  If the same player connects again within RECONNECT_GRACE_S, the new
+socket is attached to the old seat and both players get STATE_RESUME.  The
+reconnect is authenticated: the CONNECT must carry the same secret
+session_token the player registered with, so nobody else can hijack the seat.
+Otherwise the dropped player forfeits.  A DISCONNECT message (the player
+typed 'quit') is still an immediate forfeit.
 """
 from __future__ import annotations
 
 import argparse
 import enum
+import hmac
 import logging
 import random
 import signal
@@ -32,17 +45,25 @@ from cli import UsageParser, port_number
 from framing import MAX_FRAME_BYTES, FrameReader, FrameTooLarge, encode_frame
 from game import in_bounds, new_board, winning_line
 from protocol import (DEFAULT_PORT, EMPTY, ERROR_CODES, MAX_TEXT_LEN,
-                      NEXT_GAME_DELAY_S, ROLES, SYMBOLS, TURN_TIMEOUT_S,
-                      ProtocolError, build_error, build_game_over,
-                      build_game_start, build_lobby_wait, build_state_update,
-                      parse_frame, summarize, validate_envelope,
-                      validate_payload)
+                      NEXT_GAME_DELAY_S, RECONNECT_GRACE_S, ROLES, SYMBOLS,
+                      TURN_TIMEOUT_S, ProtocolError, build_error,
+                      build_game_over, build_game_start, build_lobby_wait,
+                      build_state_resume, build_state_update, parse_frame,
+                      summarize, validate_envelope, validate_payload)
 
 BIND_ADDRESS = "0.0.0.0"      # listen on every interface
 LISTEN_BACKLOG = 8            # kernel queue of not-yet-accepted connections
 MAX_SESSIONS = 8              # most session threads alive at one time
 RECV_BUFSIZE = 4096           # bytes per recv() call
 JOIN_TIMEOUT_S = 2.0          # wait for each session thread at shutdown
+# TCP keepalive: after KEEPALIVE_IDLE_S of silence the kernel probes the
+# client.  A crashed client's host answers the probe with a reset, so a drop
+# is noticed within seconds even if the client's own reset was lost on an
+# impaired link.  KEEPALIVE_COUNT is high so that probes lost to random packet
+# loss never declare a live client dead.
+KEEPALIVE_IDLE_S = 5
+KEEPALIVE_INTERVAL_S = 2
+KEEPALIVE_COUNT = 8
 
 logger = logging.getLogger("server")
 
@@ -56,17 +77,29 @@ class State(enum.Enum):
     PLAYER_TURN = "PLAYER_TURN"
     EVALUATE_MOVE = "EVALUATE_MOVE"
     CHECK_WIN_DRAW = "CHECK_WIN_DRAW"
+    WAITING_FOR_RECONNECT = "WAITING_FOR_RECONNECT"     # Sprint 5
     GAME_OVER = "GAME_OVER"
     CLEANUP = "CLEANUP"
 
 
+CONNECTED = "CONNECTED"
+TEMPORARILY_DISCONNECTED = "TEMPORARILY_DISCONNECTED"
+
+
 @dataclass(eq=False)
 class Player:
-    """A registered player.  Identity comes from the socket (B 3.4)."""
+    """A registered player.  Identity comes from the socket (B 3.4).
+
+    While the player is TEMPORARILY_DISCONNECTED, sock is None and the
+    seat (role, alias, and the room's game state) is kept for them.
+    """
 
     alias: str
     role: str                 # "PLAYER_1" or "PLAYER_2"
-    sock: socket.socket
+    sock: socket.socket | None
+    token: str | None = None  # secret session_token from the first CONNECT
+    status: str = CONNECTED
+    dropped_at: float = 0.0   # time.monotonic() when the connection dropped
 
     @property
     def symbol(self) -> str:
@@ -83,10 +116,12 @@ class Room:
 
     def __init__(self, turn_timeout_s: int = TURN_TIMEOUT_S,
                  next_game_delay_s: int = NEXT_GAME_DELAY_S,
-                 choose_first=random.choice) -> None:
+                 choose_first=random.choice,
+                 reconnect_grace_s: int = RECONNECT_GRACE_S) -> None:
         self.lock = threading.Lock()
         self.turn_timeout_s = turn_timeout_s        # 0 turns the timer off
         self.next_game_delay_s = next_game_delay_s
+        self.reconnect_grace_s = reconnect_grace_s  # seat held after a drop
         self.choose_first = choose_first            # picks game 1's opener
         self.state = State.INIT
         self.closed = False                         # set by shutdown (T21)
@@ -106,6 +141,7 @@ class Room:
         # 5. Timers; timer_gen makes a late, stale callback harmless (R5)
         self.turn_timer = None
         self.next_game_timer = None
+        self.reconnect_timer = None
         self.timer_gen = 0
         # 7. Sockets whose send failed, handled once the event completes
         self.pending_departures = []
@@ -177,11 +213,33 @@ class Room:
             self._start_game()
             self._drain_departures()
 
+    def on_reconnect_timeout(self, gen: int) -> None:
+        """CS8 (timer thread): T24, the dropped player did not come back."""
+        with self.lock:
+            if (gen != self.timer_gen
+                    or self.state is not State.WAITING_FOR_RECONNECT):
+                return                          # stale timer: ignore (R5)
+            dropped = self._dropped_player()
+            self.players[dropped.role] = None
+            logger.info("Grace period over: %s did not reconnect within "
+                        "%d s; discarding the held game", dropped.alias,
+                        self.reconnect_grace_s)
+            self._transition(State.GAME_OVER, "T24",
+                             f"{dropped.alias} did not reconnect within "
+                             f"{self.reconnect_grace_s} s")
+            self._forfeit(dropped, "CONNECTION_LOST")
+            self._drain_departures()
+
     def send_fatal_error(self, sock: socket.socket, code: str) -> None:
-        """CS6 (session thread): framing found a protocol violation."""
+        """CS6 (session thread): framing found a protocol violation.
+
+        A protocol violation is not a network drop, so the player forfeits
+        at once instead of getting a reconnect grace period.
+        """
         with self.lock:
             self._fatal(sock, code,
                         f"Frame exceeds {MAX_FRAME_BYTES} bytes.", None)
+            self._depart(sock, "CONNECTION_LOST", grace=False)
             self._drain_departures()
 
     def alias_of(self, sock: socket.socket) -> str:
@@ -234,7 +292,9 @@ class Room:
             return "QUIT"
         player = self.by_sock.get(sock)
         logger.debug("recv %s: %s", self._name(sock),
-                     line.decode("utf-8", "replace"))
+                     "(CONNECT frame not shown: it carries a session token)"
+                     if b'"session_token"' in line
+                     else line.decode("utf-8", "replace"))
         try:
             msg = parse_frame(line)                               # step 1
             msg_type = validate_envelope(                         # steps 2-4
@@ -248,7 +308,8 @@ class Room:
             return None
         logger.info("<- %s: %s", self._name(sock), summarize(msg))
         if msg_type == "CONNECT":
-            self._handle_connect(sock, msg["player_id"])
+            self._handle_connect(sock, msg["player_id"],
+                                 payload.get("session_token"))
         elif msg_type == "MOVE":
             self._handle_move(player, payload["row"], payload["col"])
         else:                                   # DISCONNECT: graceful quit
@@ -265,12 +326,46 @@ class Room:
         if msg_type == "MOVE" and player is None:
             raise ProtocolError("UNEXPECTED_MESSAGE",
                                 "Send CONNECT before MOVE.", msg_type)
+        if (msg_type == "MOVE"
+                and self.state is State.WAITING_FOR_RECONNECT):
+            raise ProtocolError(
+                "UNEXPECTED_MESSAGE",
+                f"Game paused: waiting for {self._dropped_player().alias} "
+                "to reconnect.", msg_type)
         if msg_type == "MOVE" and self.state is not State.PLAYER_TURN:
             raise ProtocolError("UNEXPECTED_MESSAGE",
                                 "No game is in progress.", msg_type)
 
-    def _handle_connect(self, sock: socket.socket, alias: str) -> None:
-        """Register a new player: T2 or T3, or reject with T20."""
+    def _handle_connect(self, sock: socket.socket, alias: str,
+                        token: str | None) -> None:
+        """Register a player: T2 or T3, a reconnect (T23), or T20."""
+        if self.state is State.WAITING_FOR_RECONNECT:
+            dropped = self._dropped_player()
+            if alias != dropped.alias:                                # T20
+                self._fatal(sock, "ROOM_FULL",
+                            "A game is in progress (waiting for "
+                            f"{dropped.alias} to reconnect).", "CONNECT")
+            elif not _token_matches(dropped, token):                  # T20
+                logger.warning("Rejected reconnect as %s from %s: session "
+                               "token missing or wrong (hijack attempt?); "
+                               "the seat stays held", alias, self._peer(sock))
+                self._fatal(sock, "RECONNECT_DENIED",
+                            f"'{alias}' is held for a reconnect, but the "
+                            "session token does not match.", "CONNECT")
+            else:                                                     # T23
+                self._resume(sock, dropped)
+            return
+        stale = self._stale_seat(alias, token)
+        if stale is not None:           # T22 + T23: old connection is dead
+            logger.warning("%s connected again with a valid session token "
+                           "while the old connection still looked open; "
+                           "treating the old connection as lost", alias)
+            old = stale.sock
+            self.by_sock.pop(old, None)
+            _shutdown_socket(old)       # its session thread then exits
+            self._pause(stale, "CONNECTION_LOST")
+            self._resume(sock, stale)
+            return
         p1 = self.players["PLAYER_1"]
         if p1 is not None and self.players["PLAYER_2"] is not None:   # T20
             self._fatal(sock, "ROOM_FULL", "A game is already in progress.",
@@ -282,7 +377,7 @@ class Room:
                              "CONNECT")
             return
         role = "PLAYER_1" if p1 is None else "PLAYER_2"
-        player = Player(alias, role, sock)
+        player = Player(alias, role, sock, token)
         self.players[role] = player
         self.by_sock[sock] = player
         if role == "PLAYER_1":                                        # T2
@@ -390,12 +485,30 @@ class Room:
                                         self.next_game_delay_s))
         self._start_next_game_timer()
 
-    def _depart(self, sock: socket.socket, reason: str) -> None:
-        """CLIENT_DISCONNECTED(P, reason): T4, T12, or T16."""
+    def _depart(self, sock: socket.socket, reason: str,
+                grace: bool = True) -> None:
+        """CLIENT_DISCONNECTED(P, reason): T22, T25, T4, T12, or T16.
+
+        A dropped connection (reason CONNECTION_LOST) in the middle of a
+        game pauses the game for a reconnect (T22) instead of ending it.
+        """
         player = self.by_sock.pop(sock, None)
         if player is None:
             return                      # never registered, or already gone
+        if (grace and reason == "CONNECTION_LOST"
+                and self.state is State.PLAYER_TURN):          # T22
+            self._pause(player, reason)
+            return
         self.players[player.role] = None
+        if self.state is State.WAITING_FOR_RECONNECT:          # T25
+            dropped = self._dropped_player()
+            self.players[dropped.role] = None
+            self._cancel_timers()
+            self._transition(State.CLEANUP, "T25",
+                             f"{player.alias} left ({reason}) while waiting "
+                             f"for {dropped.alias}; match abandoned")
+            self._cleanup(player.alias)
+            return
         if self.state is State.PLAYER_TURN:                    # T12
             self._transition(State.GAME_OVER, "T12",
                              f"{player.alias} left mid-game ({reason})")
@@ -462,6 +575,86 @@ class Room:
         self.scores = {}
         self.draws = 0
 
+    # ---- Stateful reconnection (Sprint 5) ----------------------------------
+
+    def _pause(self, player: Player, reason: str) -> None:
+        """T22: keep the game in memory and hold the dropped player's seat.
+
+        The board, scores, turn, and move count are left exactly as they
+        are; only the player's socket is forgotten.
+        """
+        player.sock = None
+        player.status = TEMPORARILY_DISCONNECTED
+        player.dropped_at = time.monotonic()
+        self._cancel_timers()                   # stop the turn timer
+        self._transition(State.WAITING_FOR_RECONNECT, "T22",
+                         f"{player.alias} disconnected ({reason}); seat "
+                         f"held for {self.reconnect_grace_s} s")
+        logger.info("%s is %s. Game state kept in memory: game %d, board "
+                    "%s, move %d, turn %s, scores %s, draws %d",
+                    player.alias, TEMPORARILY_DISCONNECTED, self.game_number,
+                    _board_text(self.board), self.move_number,
+                    self.current_turn, self.scores, self.draws)
+        self._broadcast(self._state_update(
+            waiting_for=player.alias,
+            message=f"{player.alias} disconnected. Waiting for reconnect..."))
+        self.reconnect_timer = self._new_timer(
+            self.reconnect_grace_s, self.on_reconnect_timeout,
+            "reconnect-timer")
+
+    def _resume(self, sock: socket.socket, player: Player) -> None:
+        """T23: attach the new socket to the held seat; both get STATE_RESUME.
+
+        The rejoining player is told first, then the opponent (the order of
+        the Sprint 5 sequence diagram).
+        """
+        away = time.monotonic() - player.dropped_at
+        player.sock = sock
+        player.status = CONNECTED
+        self.by_sock[sock] = player
+        self._cancel_timers()                   # stop the reconnect timer
+        logger.info("Session token verified. Re-attached %s to the new "
+                    "connection from %s after %.1f s away", player.alias,
+                    self._peer(sock), away)
+        self._transition(State.PLAYER_TURN, "T23",
+                         f"{player.alias} reconnected; game "
+                         f"{self.game_number} resumes")
+        logger.info("Restored game %d: board %s, move %d, turn %s, scores "
+                    "%s, draws %d", self.game_number,
+                    _board_text(self.board), self.move_number,
+                    self.current_turn, self.scores, self.draws)
+        p1, p2 = self.players["PLAYER_1"], self.players["PLAYER_2"]
+        for target in (player, self._opponent(player)):
+            self._send(target.sock, build_state_resume(
+                self.game_number, target.role, p1.alias, p2.alias,
+                self.board, self.current_turn, self.move_number,
+                self.last_move, self.scores, self.draws,
+                self.turn_timeout_s, player.alias))
+        self._start_turn_timer()                # a fresh turn timer
+
+    def _stale_seat(self, alias: str, token: str | None) -> Player | None:
+        """A connected seat that this CONNECT may take over.
+
+        If a player's connection dies without the server noticing (for
+        example, the TCP reset was lost on an impaired link) and the same
+        player connects again during a game with the SAME session token,
+        the old connection is treated as lost.  Without the token the
+        CONNECT is an ordinary third client and gets ROOM_FULL.
+        """
+        if self.state is not State.PLAYER_TURN:
+            return None
+        for player in self.players.values():
+            if (player is not None and player.alias == alias
+                    and player.sock is not None
+                    and _token_matches(player, token)):
+                return player
+        return None
+
+    def _dropped_player(self) -> Player | None:
+        """The TEMPORARILY_DISCONNECTED player, if there is one."""
+        return next((p for p in self.players.values()
+                     if p is not None and p.sock is None), None)
+
     # ---- Timers (rule R5: callbacks carry the generation they started in)
 
     def _start_turn_timer(self) -> None:
@@ -485,17 +678,22 @@ class Room:
 
     def _cancel_timers(self) -> None:
         self.timer_gen += 1             # a callback already running is stale
-        for timer in (self.turn_timer, self.next_game_timer):
+        for timer in (self.turn_timer, self.next_game_timer,
+                      self.reconnect_timer):
             if timer is not None:
                 timer.cancel()
-        self.turn_timer = self.next_game_timer = None
+        self.turn_timer = self.next_game_timer = self.reconnect_timer = None
 
     # ---- Sending (rule R3: only while holding the lock) -------------------
 
-    def _state_update(self) -> dict:
+    def _state_update(self, waiting_for: str | None = None,
+                      message: str | None = None) -> dict:
+        grace = self.reconnect_grace_s if waiting_for is not None else None
         return build_state_update(self.board, self.current_turn,
                                   self.move_number, self.last_move,
-                                  self.scores, self.draws)
+                                  self.scores, self.draws,
+                                  waiting_for=waiting_for,
+                                  reconnect_in_s=grace, message=message)
 
     def _send(self, sock: socket.socket, msg: dict) -> None:
         """Send one message to one client."""
@@ -506,7 +704,8 @@ class Room:
         """Send the SAME bytes to every registered player (rule R7)."""
         frame = encode_frame(msg)               # serialize exactly once
         targets = [self.players[role] for role in ROLES
-                   if self.players[role] is not None]
+                   if self.players[role] is not None
+                   and self.players[role].sock is not None]
         logger.info("-> %s: %s", ", ".join(p.alias for p in targets),
                     summarize(msg))
         for player in targets:                  # fixed order: P1 then P2
@@ -547,16 +746,54 @@ class Room:
         player = self.by_sock.get(sock)
         if player is not None:
             return player.alias
+        return self._peer(sock)
+
+    def _peer(self, sock: socket.socket) -> str:
+        """The "ip:port" a session socket connected from."""
         session = self.sessions.get(sock)
         return session[0] if session is not None else "unknown peer"
 
     def _remaining_player(self) -> Player | None:
-        return next((p for p in self.players.values() if p is not None),
-                    None)
+        """The first registered player who is still connected."""
+        return next((p for p in self.players.values()
+                     if p is not None and p.sock is not None), None)
 
     def _opponent(self, player: Player) -> Player:
         other = "PLAYER_2" if player.role == "PLAYER_1" else "PLAYER_1"
         return self.players[other]
+
+
+def _token_matches(player: Player, token: str | None) -> bool:
+    """True if token is the player's session token (constant-time compare)."""
+    return (player.token is not None and token is not None
+            and hmac.compare_digest(player.token, token))
+
+
+def _enable_keepalive(sock: socket.socket) -> None:
+    """Short TCP keepalive so a dead client is noticed within seconds.
+
+    Best effort: an option the platform does not support is skipped.
+    """
+    idle = getattr(socket, "TCP_KEEPIDLE",               # Linux
+                   getattr(socket, "TCP_KEEPALIVE", None))   # macOS
+    for level, option, value in (
+            (socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1),
+            (socket.IPPROTO_TCP, idle, KEEPALIVE_IDLE_S),
+            (socket.IPPROTO_TCP, getattr(socket, "TCP_KEEPINTVL", None),
+             KEEPALIVE_INTERVAL_S),
+            (socket.IPPROTO_TCP, getattr(socket, "TCP_KEEPCNT", None),
+             KEEPALIVE_COUNT)):
+        if option is None:
+            continue
+        try:
+            sock.setsockopt(level, option, value)
+        except OSError:
+            pass
+
+
+def _board_text(board: list) -> str:
+    """Compact one-line board for logs, e.g. 'X-O/-X-/---'."""
+    return "/".join("".join(row) for row in board)
 
 
 def _shutdown_socket(sock: socket.socket) -> None:
@@ -632,6 +869,7 @@ def accept_loop(listener: socket.socket, room: Room) -> None:
         peer = f"{addr[0]}:{addr[1]}"
         try:                                # small frames: send right away
             conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            _enable_keepalive(conn)
         except OSError:                     # peer already reset: drop it
             conn.close()
             continue

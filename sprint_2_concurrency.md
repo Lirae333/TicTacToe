@@ -4,13 +4,16 @@
 |---|---|
 | **Project** | CS 457 Networked Tic-Tac-Toe |
 | **Author** | Evan Lira |
-| **Sprint** | 2: Game Behavior & Server Concurrency Architecture |
-| **Version** | 1.0 (implements protocol version 1.2) |
-| **Last updated** | 2026-10-18 |
+| **Sprint** | 2: Game Behavior & Server Concurrency Architecture (updated in Sprint 5) |
+| **Version** | 1.1 (implements protocol version 1.3) |
+| **Last updated** | 2026-12-06 |
+| **File** | `sprint_2_concurrency.md` (renamed from `docs/concurrency_design.md` for the final documentation package) |
 | **Concurrency model** | **Option A: multi-threading.** One worker thread per client socket, plus one `threading.Lock` guarding all shared game state. |
-| **Companion documents** | [`protocol_blueprint.md`](protocol_blueprint.md) · [`fsm_specification.md`](fsm_specification.md) · [`ai_prompts.md`](ai_prompts.md) |
+| **Companion documents** | [`sprint_1_protocol.md`](sprint_1_protocol.md) · [`sprint_1_fsm.md`](sprint_1_fsm.md) · [`docs/ai_prompts.md`](docs/ai_prompts.md) |
 
-This document specifies how the server handles several client connections at the same time without blocking, how shared game state is kept consistent across threads, and how moves, turn switches, and scores are broadcast to both clients. The wire protocol and the state machine from Sprint 1 are unchanged. References written as **B§n** point to [`protocol_blueprint.md`](protocol_blueprint.md), and **F§n** / **T*n*** to [`fsm_specification.md`](fsm_specification.md).
+This document specifies how the server handles several client connections at the same time without blocking, how shared game state is kept consistent across threads, and how moves, turn switches, and scores are broadcast to both clients. The wire protocol and the state machine from Sprint 1 are unchanged. References written as **B§n** point to [`sprint_1_protocol.md`](sprint_1_protocol.md), and **F§n** / **T*n*** to [`sprint_1_fsm.md`](sprint_1_fsm.md).
+
+**Sprint 5 addition:** a dropped connection no longer ends the game. The game is held in memory for a 60 s reconnect grace period (F§3.9, transitions T22–T25). This adds one more timer and one more critical section to the same single-lock design. §8 explains how the pause and the resume stay atomic.
 
 ---
 
@@ -23,7 +26,8 @@ This document specifies how the server handles several client connections at the
 5. [Client State & Turn Synchronization](#5-client-state--turn-synchronization)
 6. [Score & Leaderboard Synchronization](#6-score--leaderboard-synchronization)
 7. [Synchronous Broadcast Mechanism](#7-synchronous-broadcast-mechanism)
-8. [Revision History](#8-revision-history)
+8. [Stateful Disconnect & Reconnect (Sprint 5)](#8-stateful-disconnect--reconnect-sprint-5)
+9. [Revision History](#9-revision-history)
 
 ### Sprint 2 Requirements Traceability
 
@@ -36,6 +40,7 @@ This document specifies how the server handles several client connections at the
 | At least 2 simultaneous clients without blocking the server main loop | [§2.3](#23-why-the-server-never-blocks), [§2.4](#24-multi-client-capacity-planning) |
 | Turn enforcement prevents out-of-turn moves from corrupting game state | [§5.3](#53-turn-enforcement), [§4.6](#46-race-conditions-and-how-they-are-prevented) |
 | Broadcast guarantees both clients receive state updates synchronously | [§7](#7-synchronous-broadcast-mechanism) |
+| **Sprint 5** Server keeps the game state when a client drops, and re-attaches the returning client without state loss | [§8](#8-stateful-disconnect--reconnect-sprint-5) |
 
 ---
 
@@ -79,7 +84,7 @@ The room never holds more than two players, so Option B's scalability brings no 
 | Main thread (accept loop) | 1 | Whole server run |
 | Session threads for registered players | ≤ 2 | One connection |
 | Session threads for other connections (waiting to send `CONNECT`, retrying a taken alias, or about to get `ROOM_FULL`) | ≤ `MAX_SESSIONS` − 2 | Until they register, are rejected, or disconnect |
-| Timer thread (`threading.Timer`) | ≤ 1 at a time. The turn timer and the next-game timer never run together. | ≤ 60 s |
+| Timer thread (`threading.Timer`) | ≤ 1 at a time. The turn timer, the next-game timer, and the reconnect timer (Sprint 5) never run together: starting one cancels the others. | ≤ 60 s |
 
 | Constant | Value | Purpose |
 |---|---|---|
@@ -101,7 +106,7 @@ flowchart LR
     M -- "spawn per accepted socket" --> SB[Session thread B<br/>recv loop: Bob]
     SA -- "with room.lock" --> R{{Room<br/>board, turn, players,<br/>scores, timers}}
     SB -- "with room.lock" --> R
-    TM[Timer thread<br/>turn / next game] -- "with room.lock" --> R
+    TM[Timer thread<br/>turn / next game / reconnect] -- "with room.lock" --> R
     R -- "sendall() under room.lock" --> CA((Client A socket))
     R -- "sendall() under room.lock" --> CB((Client B socket))
 ```
@@ -110,7 +115,7 @@ flowchart LR
 |---|---|---|
 | **Main** | The listening socket; the `accept()` loop; spawning session threads; Ctrl-C handling | Briefly, under `room.lock`: admission count (CS0) and shutdown (CS5) |
 | **Session** (one per client socket) | The **receive side** of its socket, its `FrameReader` buffer, and the socket's `close()` | Under `room.lock`: once per complete frame (CS1) and once at teardown (CS2) |
-| **Timer** | Nothing | Under `room.lock`: turn timeout (CS3) or next game (CS4) |
+| **Timer** | Nothing | Under `room.lock`: turn timeout (CS3), next game (CS4), or reconnect grace period over (CS8) |
 
 The **send side** of every client socket is shared, because any thread may broadcast to both players. It is used only while holding `room.lock` (§7).
 
@@ -120,10 +125,10 @@ The **send side** of every client socket is shared, because any thread may broad
 |---|---|---|---|---|---|
 | 1 | **Startup** | Main | — | `socket()`, `setsockopt(SO_REUSEADDR)`, `bind(("0.0.0.0", 5457))`, `listen(8)`, create `Room` | T1 |
 | 2 | **Listening socket accept** | Main | CS0 (µs) | `accept()` returns `(conn, addr)`. Admission check against `MAX_SESSIONS`. Set `TCP_NODELAY` (small interactive frames). Start a daemon thread `session-<ip>:<port>` running `client_session(conn, room)` (F§5.5). The main thread **returns to `accept()` immediately**. | — |
-| 3 | **Client registration** | Session | CS1 | The session thread `recv()`s **without** the lock and feeds `FrameReader`. The first complete `CONNECT` frame is dispatched under the lock: alias validated, then registered as `PLAYER_1` (`LOBBY_WAIT`) or `PLAYER_2` (`GAME_START` + `STATE_UPDATE` to both). An invalid or taken alias gets a non-fatal `ERROR` and the client may retry; a full room gets fatal `ROOM_FULL`. | T2, T3, T5, T20 |
+| 3 | **Client registration** | Session | CS1 | The session thread `recv()`s **without** the lock and feeds `FrameReader`. The first complete `CONNECT` frame is dispatched under the lock: alias validated, then registered as `PLAYER_1` (`LOBBY_WAIT`) or `PLAYER_2` (`GAME_START` + `STATE_UPDATE` to both). An invalid or taken alias gets a non-fatal `ERROR` and the client may retry; a full room gets fatal `ROOM_FULL`. **Sprint 5:** while the game waits for a dropped player, a `CONNECT` with that player's alias re-attaches this new socket to the held seat, and `STATE_RESUME` goes to both players (§8). | T2, T3, T5, T20, T23 |
 | 4 | **Active game loop servicing** | Session | CS1 per frame | Loop: `recv()` (no lock) → `FrameReader.feed()` (thread-local) → for each complete frame, acquire `room.lock` → validate (B§5.2) → transition → broadcast → release. Then back to `recv()`. | T6–T11, T15 |
-| 5 | **Timers** | Timer | CS3 / CS4 | `threading.Timer` fires and calls `room.on_turn_timeout(gen)` or `room.on_next_game(gen)`, which acquires the lock and runs the transition only if `gen` is still current. | T13, T17 |
-| 6 | **Client socket teardown** | Session | CS2 | Triggered by a `DISCONNECT` frame, EOF (`recv()` returns `b""`), `ConnectionResetError`/`BrokenPipeError`/`TimeoutError`, or a server-initiated `shutdown(SHUT_RDWR)` (F§5.1). The `finally:` block calls `room.client_disconnected(sock, reason)` under the lock (forfeit, `LOBBY_WAIT` to the opponent, free the slot), then `sock.close()` **outside** the lock. The thread exits. | T4, T12, T14, T16, T18 |
+| 5 | **Timers** | Timer | CS3 / CS4 / CS8 | `threading.Timer` fires and calls `room.on_turn_timeout(gen)`, `room.on_next_game(gen)`, or `room.on_reconnect_timeout(gen)`. The method acquires the lock and runs the transition only if `gen` is still current. | T13, T17, T24 |
+| 6 | **Client socket teardown** | Session | CS2 | Triggered by a `DISCONNECT` frame, EOF (`recv()` returns `b""`), `ConnectionResetError`/`BrokenPipeError`/`TimeoutError`, or a server-initiated `shutdown(SHUT_RDWR)` (F§5.1). The `finally:` block calls `room.client_disconnected(sock, reason)` under the lock, then `sock.close()` **outside** the lock, and the thread exits. Under the lock:<br>• a `DISCONNECT` forfeits (`GAME_OVER` and `LOBBY_WAIT` to the opponent, slot freed);<br>• in a running game, a dropped connection (EOF or RST) instead **pauses the game and holds the seat** (T22).<br>The paused game does not belong to this thread: a later reconnect gets a new session thread. | T4, T12, T14, T16, T18, T22, T25 |
 | 7 | **Server shutdown** | Main | CS5 | Ctrl-C (`KeyboardInterrupt`) → `room.shutdown()`: cancel timers, send `ERROR SERVER_SHUTDOWN` to every registered client, `shutdown(SHUT_RDWR)` each socket (which wakes its session thread with EOF). Release the lock, **then** `join()` the session threads (2 s timeout) and close the listening socket. | T21 |
 
 ### 3.3 Main Accept Loop (reference pattern)
@@ -194,9 +199,10 @@ sequenceDiagram
         R-->>C1: STATE_UPDATE
         R-->>C2: STATE_UPDATE
     end
-    C2->>TB: DISCONNECT, or EOF (FIN), or RST
+    C2->>TB: DISCONNECT (Bob typed quit)
     TB->>R: client_disconnected(Bob) acquires room.lock
     Note over R: Alice wins by forfeit, scores Alice 1 - Bob 0, reset match
+    Note over TB,R: An EOF or RST here would pause the game for a reconnect instead (section 8)
     R-->>C1: GAME_OVER (FORFEIT, winner Alice)
     R-->>C1: LOBBY_WAIT (Alice is now PLAYER_1 of a new match)
     Note over R: release room.lock
@@ -214,10 +220,10 @@ Every resource below can be read or written by more than one thread. All of them
 | # | Shared resource | Python representation | Written by (thread · transition) | Read by | Guard |
 |---|---|---|---|---|---|
 | 1 | **Game board matrix** | `room.board: list[list[str]]` (3×3 of `"X"`, `"O"`, `"-"`) | Session · T8 (place symbol); session/timer · T5 (reset) | Every `STATE_UPDATE` build, win/draw check | `room.lock` |
-| 2 | **Active turn state** | `room.current_turn`, `room.first_turn`, `room.move_number`, `room.game_number`, `room.state` (FSM state enum) | Session · T5–T11; timer · T13, T17 | Turn check (§5.3), every broadcast | `room.lock` |
-| 3 | **Connected client socket list** | `room.players: {"PLAYER_1": Player or None, "PLAYER_2": ...}`, where `Player` = alias, symbol, socket; plus `room.by_sock: {socket: Player}` | Session · T2, T3, T4, T12, T16, T18; timer · T13 | Every send/broadcast, alias lookup | `room.lock` |
-| 4 | **Round scores** | `room.scores: {alias: int}`, `room.draws: int` | Session · T10, T11, T12; timer · T13; cleanup · T18 | `STATE_UPDATE`, `GAME_OVER` | `room.lock` |
-| 5 | **Timers** | `room.turn_timer`, `room.next_game_timer`, `room.timer_gen` | Any thread that starts or cancels a timer | Timer callbacks (staleness check) | `room.lock` |
+| 2 | **Active turn state** | `room.current_turn`, `room.first_turn`, `room.move_number`, `room.game_number`, `room.state` (FSM state enum, including `WAITING_FOR_RECONNECT`) | Session · T5–T11, T22, T23; timer · T13, T17, T24 | Turn check (§5.3), every broadcast | `room.lock` |
+| 3 | **Connected client socket list** | `room.players: {"PLAYER_1": Player or None, "PLAYER_2": ...}`, where `Player` = alias, symbol, socket, `status`. While a player is `TEMPORARILY_DISCONNECTED`, the seat stays in `players` with `sock = None`. Plus `room.by_sock: {socket: Player}` (connected players only). | Session · T2, T3, T4, T12, T16, T18, T22, T23, T25; timer · T13, T24 | Every send/broadcast, alias lookup | `room.lock` |
+| 4 | **Round scores** | `room.scores: {alias: int}`, `room.draws: int` | Session · T10, T11, T12; timer · T13, T24; cleanup · T18 | `STATE_UPDATE`, `GAME_OVER`, `STATE_RESUME` | `room.lock` |
+| 5 | **Timers** | `room.turn_timer`, `room.next_game_timer`, `room.reconnect_timer`, and `room.timer_gen`, which covers all three timers | Any thread that starts or cancels a timer | Timer callbacks (staleness check) | `room.lock` |
 | 6 | **Socket send side** | `player.sock.sendall()` on each client socket | Any thread that broadcasts | — | `room.lock` (prevents interleaved frames, §7) |
 | 7 | **Deferred departures** | `room.pending_departures: list[socket]` | `_send()` when a send fails | `_drain_departures()` | `room.lock` |
 | 8 | **Session count** | `room.session_count: int` | Main (admission) and session (exit) | Admission check | `room.lock` |
@@ -238,13 +244,14 @@ Each public `Room` method is **exactly one** critical section: the lock is acqui
 | CS | Method | Thread | Entered when | Work inside the lock | After release |
 |---|---|---|---|---|---|
 | CS0 | `admit(conn)` | Main | After each `accept()` | Check and increment `session_count` | Spawn the session thread, or send `ROOM_FULL` and close the unshared socket |
-| CS1 | `dispatch(sock, line)` | Session | Once per complete frame | Parse and validate (B§5.2), FSM transition, broadcasts, drain departures | Back to `recv()` |
-| CS2 | `client_disconnected(sock, reason)` | Session (`finally:`) | Once per connection | Forfeit or cleanup (T4/T12/T16 → T14/T18), decrement `session_count`, drain departures | `sock.close()`, thread exits |
+| CS1 | `dispatch(sock, line)` | Session | Once per complete frame | Parse and validate (B§5.2), FSM transition, broadcasts, drain departures. A `CONNECT` can resume a held seat (T23), or replace a stale connection when the `CONNECT` carries that player's session token (T22 + T23 in this one section). A wrong token for a held seat gets `RECONNECT_DENIED`. | Back to `recv()` |
+| CS2 | `client_disconnected(sock, reason)` | Session (`finally:`) | Once per connection | A dropped connection mid-game pauses the game (T22); otherwise forfeit or cleanup (T4/T12/T16/T25 → T14/T18/T19). Then decrement `session_count` and drain departures. | `sock.close()`, thread exits |
 | CS3 | `on_turn_timeout(gen)` | Timer | 60 s after a turn starts | Staleness check, then T13 → T14 → T18 | Timer thread exits |
 | CS4 | `on_next_game(gen)` | Timer | 5 s after a win/draw `GAME_OVER` | Staleness check, then T17 → T5 | Timer thread exits |
 | CS5 | `shutdown()` | Main | Ctrl-C | T21: cancel timers, fatal `ERROR` + `shutdown(SHUT_RDWR)` to each player | `join()` session threads, close listener |
-| CS6 | `send_fatal_error(sock, code)` | Session | `FrameTooLarge` | Fatal `ERROR` to that socket + `shutdown(SHUT_RDWR)` | Session loop's `finally:` runs CS2 |
+| CS6 | `send_fatal_error(sock, code)` | Session | `FrameTooLarge` | Fatal `ERROR` to that socket + `shutdown(SHUT_RDWR)`, then the departure with **no grace period** (a running game is a forfeit, T12) | Session loop's `finally:` runs CS2, which is then a no-op |
 | CS7 | `alias_of(sock)` | Session (logging) | Logging a disconnect | Read `by_sock` | — |
+| CS8 | `on_reconnect_timeout(gen)` | Timer | 60 s after a drop paused the game (Sprint 5) | Staleness check (`gen` current and state still `WAITING_FOR_RECONNECT`), then T24 → T14 → T18 | Timer thread exits |
 
 ### 4.4 Acquisition / Release Patterns (reference code)
 
@@ -266,6 +273,7 @@ class Room:
         self.by_sock = {}
         self.scores, self.draws = {}, 0                      # 4. round scores
         self.turn_timer = self.next_game_timer = None        # 5. timers
+        self.reconnect_timer = None                          #    (Sprint 5: seat held after a drop)
         self.timer_gen = 0
         self.pending_departures = []                         # 7. deferred departures
         self.session_count = 0                               # 8. live session threads
@@ -290,6 +298,16 @@ class Room:
             if gen != self.timer_gen or self.state is not State.PLAYER_TURN:
                 return                                       # stale timer: do nothing (F§6 rule 4)
             self._turn_timeout()                             # T13 -> T14 -> T18
+            self._drain_departures()
+
+    def on_reconnect_timeout(self, gen):                     # CS8, timer thread (Sprint 5)
+        with self.lock:
+            if (gen != self.timer_gen
+                    or self.state is not State.WAITING_FOR_RECONNECT):
+                return                                       # player came back, or timer canceled
+            dropped = self._dropped_player()                 # the TEMPORARILY_DISCONNECTED seat
+            self.players[dropped.role] = None
+            self._forfeit(dropped, "CONNECTION_LOST")        # T24 -> T14 -> T18
             self._drain_departures()
 
     def shutdown(self):                                      # CS5, main thread
@@ -330,7 +348,7 @@ The next-game timer (`on_next_game`, CS4) follows the same pattern as `on_turn_t
 | **R2** | The lock is **never held across `recv()`**. A session thread acquires it only after `FrameReader` has produced a complete frame. | A silent client must never block other threads (§2.3) |
 | **R3** | Every `sendall()` to a client socket happens **inside** the lock. | Frames from two threads can never interleave on one socket, and broadcasts reach both clients in the same order (§7) |
 | **R4** | There is one lock, and it is never re-acquired by its holder: public methods lock, private `_` methods never call public ones. Never `join()` a thread or wait on an event while holding the lock. | No deadlock is possible: no lock ordering, no self-deadlock, no wait-for cycle |
-| **R5** | Timers carry a generation number (`timer_gen`). A callback that wakes up with an old number does nothing. | A canceled timer that fires anyway cannot end a newer turn |
+| **R5** | Timers carry a generation number (`timer_gen`). A callback that wakes up with an old number does nothing. One counter covers the turn, next-game, and reconnect timers. | A canceled timer that fires anyway cannot end a newer turn, or a game that has already resumed |
 | **R6** | Only a socket's own session thread calls `recv()` or `close()` on it. Other threads end a connection with `shutdown(SHUT_RDWR)`. | No thread ever reads from, or closes, a socket that another thread is using |
 | **R7** | A broadcast is serialized **once**, and the same `bytes` object goes to every client. | Both clients receive identical state |
 
@@ -345,6 +363,8 @@ The next-game timer (`on_next_game`, CS4) follows the same pattern as `on_turn_t
 | Two clients `CONNECT` with the same alias, or a third client `CONNECT`s while the second registers | Two players named `Alice`, or three players in a two-slot room | The alias check, slot check, and registration are one critical section (T2/T3/T20) |
 | Disconnect vs. move vs. next-game timer | Forfeit counted twice, or a game started with a departed player | Run-to-completion with idempotent `CLIENT_DISCONNECTED` (F§6) |
 | Send failure in the middle of a broadcast | Exception escapes and the other client never gets the update | `_send()` catches `OSError`, the broadcast continues to the other client, and the dead socket is handled afterwards by `_drain_departures()` (§7) |
+| The returning player's `CONNECT` (new session thread) and the reconnect timer firing (timer thread) | The player is re-attached **and** forfeited, so a resumed game has an empty seat | Both are critical sections. If `CONNECT` runs first, T23 cancels the timer and bumps `timer_gen`, so the late callback is ignored (R5). If the timer runs first, the seat is gone and the `CONNECT` is an ordinary registration. |
+| The old session thread reporting a drop and the new session thread resuming the same player | The new socket is detached again, or the game is paused after it resumed | The old socket is removed from `by_sock` when its drop is handled (T22) or when an authenticated reconnect replaces it. The old thread's `client_disconnected()` then finds no player and does nothing (F§6 rule 2). |
 
 ### 4.7 Race Condition Sequence Diagram
 
@@ -479,11 +499,12 @@ The protections against an out-of-turn move corrupting state, all of which hold 
 
 | Field | Type | Example after Alice wins game 1 | Created | Changed by (all under `room.lock`) | Reset |
 |---|---|---|---|---|---|
-| `room.scores` | `dict[str, int]`, alias → round wins | `{"Alice": 1, "Bob": 0}` | T5, first game of a match: `{P1: 0, P2: 0}` | T10 win: `scores[winner] += 1`; T12/T13 forfeit: `scores[survivor] += 1` | T18 / T19 (match ends) |
+| `room.scores` | `dict[str, int]`, alias → round wins | `{"Alice": 1, "Bob": 0}` | T5, first game of a match: `{P1: 0, P2: 0}` | T10 win: `scores[winner] += 1`; T12/T13/T24 forfeit: `scores[survivor] += 1` | T18 / T19 (match ends) |
 | `room.draws` | `int` | `0` | T5: `0` | T11 draw: `draws += 1` | T18 / T19 |
 | `room.game_number` | `int` | `1` | T5: `1` | T17 → T5: `+= 1` | T18 / T19 |
 
-- **Lifetime: one match.** Scores live as long as the same two players stay connected. When either leaves, `CLEANUP` resets them and the remaining player starts a new match at 0–0.
+- **Lifetime: one match.** Scores live as long as the same two players stay in the match. When either leaves, `CLEANUP` resets them and the remaining player starts a new match at 0–0.
+- **A dropped connection does not end the match (Sprint 5).** While the game waits for a reconnect, the scores stay in memory unchanged, and `STATE_RESUME` sends them back to both players. They reset only if the dropped player does not return in time (T24 → T18) or the match is abandoned (T25 → T19).
 - **Memory only.** Nothing is written to disk. A server restart clears all scores, which is intentional for a lab game.
 - **The server is the only scorekeeper.** Clients never compute scores; they display the latest values the server sent.
 
@@ -499,6 +520,9 @@ The protections against an out-of-turn move corrupting state, all of which hold 
    Both clients get both messages, in the same order, before any other event can run.
 3. **Next round:** after `NEXT_GAME_DELAY_S`, the timer's critical section sends `GAME_START`, then a `STATE_UPDATE` that carries the scores forward.
 4. **Forfeit:** the remaining player gets `GAME_OVER (FORFEIT)` with their score already incremented, then `LOBBY_WAIT`. The scores reset afterwards.
+5. **Pause and resume (Sprint 5):**
+   - When a player drops, the remaining player's paused `STATE_UPDATE` still carries the full scoreboard.
+   - On reconnect, `STATE_RESUME` carries the board, the turn, and the scores to **both** players, so the returning client, which lost all of its state, redraws the leaderboard from the server's copy.
 
 Clients render the leaderboard from the latest `STATE_UPDATE` or `GAME_OVER`, e.g. `Score: Alice 1, Bob 0, Draws 0`.
 
@@ -554,7 +578,7 @@ All server→client traffic goes through two helpers, which are only ever called
         frame = encode_frame(msg)                        # serialize ONCE (B§2.6)
         for role in ("PLAYER_1", "PLAYER_2"):            # fixed order
             player = self.players[role]
-            if player is not None:
+            if player is not None and player.sock is not None:   # skip a held seat (Sprint 5)
                 self._send(player, frame)                # same bytes to every client
 ```
 
@@ -566,7 +590,7 @@ All server→client traffic goes through two helpers, which are only ever called
 | **Atomic with the state change.** No client can see a state another client never sees, or a half-applied move. | The mutation and the broadcast to every client happen in one critical section |
 | **Same order on every socket.** If update *A* is broadcast before *B*, both clients receive *A* first. | All sends are made under the lock (R3), and TCP preserves order within each connection |
 | **No interleaved frames.** | Only one thread at a time can call `sendall()` on any client socket |
-| **One dead client cannot stop delivery to the other.** | `_send()` catches `OSError`, the loop continues to the next player, and the dead player's departure (forfeit) runs afterwards in the same critical section |
+| **One dead client cannot stop delivery to the other.** | `_send()` catches `OSError`, the loop continues to the next player, and the dead player's departure runs afterwards in the same critical section. In a running game that departure pauses the game for a reconnect (T22). |
 
 **Why not send after releasing the lock?** If threads took a snapshot, released the lock, and then sent, two broadcasts could cross: thread 1 snapshots state *s1*, thread 2 snapshots *s2* and sends it first, and a client would receive *s2* and then the stale *s1*. Holding the lock across the sends rules this out.
 
@@ -576,8 +600,85 @@ All server→client traffic goes through two helpers, which are only ever called
 
 ---
 
-## 8. Revision History
+## 8. Stateful Disconnect & Reconnect (Sprint 5)
+
+### 8.1 What Changes in the Thread Model
+
+Nothing structural: the main thread still only accepts, each connection still gets its own session thread, and one lock still guards the whole room. Sprint 5 adds:
+
+| Addition | Where | Notes |
+|---|---|---|
+| `Player.status` and a held seat | Shared resource 3 (§4.1) | A `TEMPORARILY_DISCONNECTED` player keeps their seat in `players` with `sock = None`, and is removed from `by_sock`. Broadcasts skip the seat (§7). |
+| `reconnect_timer` | Shared resource 5, timer thread | `RECONNECT_GRACE_S` = 60 s. Started on the pause (T22), canceled on the resume (T23), the abandon (T25), or shutdown (T21). |
+| CS8 `on_reconnect_timeout(gen)` | Timer thread | The grace period ran out: the dropped player forfeits (T24). |
+| Pause (T22) | Inside CS2 (the dropped connection's `finally:`), or CS1/CS2/CS3/CS4/CS6 when a failed send is drained | The old session thread reports the drop and exits as before; the game outlives it. |
+| Resume (T23) | Inside CS1 of the **new** connection's session thread | The returning client is accepted like any client: new socket, new session thread. Its `CONNECT` re-attaches that socket to the held seat. |
+
+The client side mirrors this:
+- `quit` sends `DISCONNECT`, a deliberate forfeit.
+- Ctrl-C closes the socket with `SO_LINGER` 0. The client's kernel sends a TCP RST, so the server's blocked `recv()` raises `ConnectionResetError` at once, the same as a crash.
+
+### 8.2 Why the Single Lock Keeps Pause and Resume Atomic
+
+- **The pause is one critical section.** Forgetting the socket, stopping the turn timer, logging the held state, sending the paused `STATE_UPDATE` to the opponent, and starting the reconnect timer all happen while holding `room.lock`. No other thread can see a game that is half paused. A `MOVE` the opponent sends right after the pause is checked against `WAITING_FOR_RECONNECT` and rejected (`UNEXPECTED_MESSAGE`), so the held board cannot change.
+- **The resume is one critical section.** Attaching the new socket, canceling the reconnect timer, and sending `STATE_RESUME` to the returning player and then to the opponent happen together, with a fresh turn timer. Both clients therefore receive the same snapshot, in the same order, before any `MOVE` can be processed (R3, R7).
+- **No state is copied or rebuilt.** The board, turn, move count, and scores never leave the `Room` object. The pause changes only the player's socket and status, and the resume reads the same fields, so nothing can be lost between the two.
+- **Races resolve by order, not by luck.** A reconnect racing the grace timer is decided by which critical section runs first, and the generation number (R5) makes the loser harmless (§4.6). A reconnect that arrives before the old connection's failure is noticed is handled in the same critical section that registers it: with the player's session token the stale socket is replaced (F§2.2), otherwise `ROOM_FULL`. The token check happens inside the same critical section, so a hijack attempt can never slip in between the check and the re-attach.
+
+### 8.3 Disconnect & Reconnect Sequence Diagram
+
+Alice's client is killed with Ctrl-C in the middle of game 2. She runs it again with the same name, and the game resumes. This mirrors the Sprint 5 reconnection architecture flow.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    actor C1 as Client 1 (Alice, Player X)
+    participant TA as Old session thread A
+    participant R as Game Server Room (room.lock)
+    participant TN as New session thread A2
+    actor C2 as Client 2 (Bob, Player O)
+
+    Note over C1,C2: Game 2 in progress, turn Alice, scores Alice 1 - Bob 0
+    C1-xTA: Ctrl-C closes the socket with SO_LINGER 0 (TCP RST)
+    Note over TA: recv() raises ConnectionResetError
+    TA->>R: client_disconnected(Alice) acquires room.lock
+    Note over R: T22 PLAYER_TURN to WAITING_FOR_RECONNECT
+    Note over R: Alice TEMPORARILY_DISCONNECTED, board, turn and scores kept in memory, 60 s reconnect timer started
+    R-->>C2: STATE_UPDATE (Alice disconnected. Waiting for reconnect...)
+    Note over R: release room.lock
+    TA->>TA: sock.close() outside the lock, thread exits
+    C2->>R: MOVE while paused
+    R-->>C2: ERROR UNEXPECTED_MESSAGE (game paused)
+    Note over C1: Alice re-runs client.py with the same alias
+    C1->>TN: new TCP connection, accept loop spawns session thread A2
+    C1->>TN: CONNECT (player_id Alice)
+    TN->>R: dispatch() acquires room.lock
+    Note over R: alias matches the held seat, T23 to PLAYER_TURN
+    Note over R: attach new socket, cancel reconnect timer, start a fresh turn timer
+    R-->>C1: STATE_RESUME (board, scores Alice 1 - Bob 0, turn Alice)
+    R-->>C2: STATE_RESUME (board, scores Alice 1 - Bob 0, turn Alice)
+    Note over R: release room.lock
+    Note over C1,C2: Game resumes without state loss
+    opt Alice does not come back within 60 s
+        R->>R: reconnect timer, CS8 on_reconnect_timeout
+        Note over R: T24, Bob wins by forfeit (CONNECTION_LOST), then LOBBY_WAIT
+    end
+```
+
+The server log for this sequence shows each step:
+1. `Connection to Alice lost abruptly: ConnectionResetError(...)`
+2. `FSM T22 PLAYER_TURN -> WAITING_FOR_RECONNECT`
+3. `Game state kept in memory: ...`
+4. `Re-attached Alice to the new connection from ... after n s away`
+5. `FSM T23 WAITING_FOR_RECONNECT -> PLAYER_TURN`
+6. `Restored game 2: ...`
+7. the two `STATE_RESUME` sends
+
+---
+
+## 9. Revision History
 
 | Version | Date | Changes |
 |---|---|---|
 | 1.0 | 2026-10-18 | Initial Sprint 2 design: thread-per-client model with one `threading.Lock`, connection lifecycle, capacity plan, shared-resource and critical-section analysis, locking rules, race-condition table, four Mermaid sequence diagrams (lifecycle, race, move round-trip, score broadcast), score storage and broadcast design, synchronous broadcast guarantees. |
+| 1.1 | 2026-12-06 | Sprint 5 stateful disconnect & reconnect:<br>• Reconnect timer thread and critical section CS8 (§2.4, §3.1, §4.3).<br>• Held seats (`Player.status`, `sock = None`) and `reconnect_timer` (§4.1).<br>• Pause and resume in the lifecycle (§3.2), with new races (§4.6).<br>• Score lifetime across a reconnect (§6).<br>• Broadcast skips a held seat (§7).<br>• New §8 with a reconnect sequence diagram.<br>• File renamed from `docs/concurrency_design.md` to `sprint_2_concurrency.md`; Revision History moved from §8 to §9. |

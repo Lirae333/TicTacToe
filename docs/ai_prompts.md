@@ -6,11 +6,11 @@
 | **Author** | Evan Lira |
 | **Version** | 1.0 (targets protocol version 1.2) |
 | **Last updated** | 2026-10-04 |
-| **Companion documents** | [`protocol_blueprint.md`](protocol_blueprint.md) · [`fsm_specification.md`](fsm_specification.md) |
+| **Companion documents** | [`sprint_1_protocol.md`](../sprint_1_protocol.md) · [`sprint_1_fsm.md`](../sprint_1_fsm.md) |
 
 AI coding tools (e.g. Claude, ChatGPT, GitHub Copilot) left unconstrained produce generic socket boilerplate: an echo server, `recv(1024)` treated as one message, ad-hoc strings. That does not implement this protocol. This document records the **system prompt** and **task prompts** used to force AI tools to generate code, above all the **parser and serialization functions**, that matches the exact schema in the protocol blueprint. It also defines how AI output is checked before it is accepted.
 
-Section references written as **B§n** point to [`protocol_blueprint.md`](protocol_blueprint.md), and **F§n** to [`fsm_specification.md`](fsm_specification.md).
+Section references written as **B§n** point to [`sprint_1_protocol.md`](../sprint_1_protocol.md), and **F§n** to [`sprint_1_fsm.md`](../sprint_1_fsm.md).
 
 ---
 

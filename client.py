@@ -10,24 +10,44 @@ Usage:  python3 client.py -i <server_hostname_or_ip> -p <port>
 3. The main thread receives frames and draws the game.  A daemon input
    thread reads the player's commands and sends MOVE or DISCONNECT.
 
-The board on screen is always the board from the latest STATE_UPDATE.  The
-client never changes it on its own; the server is the authority.
+The board on screen is always the board from the latest STATE_UPDATE or
+STATE_RESUME.  The client never changes it on its own; the server is the
+authority.
+
+Leaving (Sprint 5):
+  * 'quit' sends DISCONNECT: a graceful exit, and the opponent wins.
+  * Ctrl-C aborts the connection with a TCP reset (no DISCONNECT), the same
+    as a crash or a network drop.  The server holds the game for
+    RECONNECT_GRACE_S seconds; running the client again with the same name
+    rejoins the game where it stopped (STATE_RESUME).
+
+Reconnects are authenticated.  The first time a name is used with a server,
+the client creates a random secret session token and saves it in
+SESSION_FILE (readable only by the user).  Every CONNECT carries it, and the
+server gives a held seat back only to a CONNECT with the same token.
 """
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import re
+import secrets
 import socket
+import struct
 import sys
 import threading
 
 from cli import UsageParser, hostname, port_number
 from framing import FrameReader, FrameTooLarge, encode_frame
-from protocol import (DEFAULT_PORT, EMPTY, ROLES, ProtocolError,
-                      build_connect, build_disconnect, build_move,
-                      is_valid_alias, parse_frame, validate_server_message)
+from protocol import (DEFAULT_PORT, EMPTY, RECONNECT_GRACE_S, ROLES,
+                      ProtocolError, build_connect, build_disconnect,
+                      build_move, is_valid_alias, is_valid_token,
+                      parse_frame, validate_server_message)
 
+SESSION_FILE = (os.environ.get("TICTACTOE_SESSION_FILE")
+                or os.path.join(os.path.expanduser("~"),
+                                ".tictactoe_session.json"))
 CONNECT_TIMEOUT_S = 10      # give up on connect() after this long
 CLOSE_TIMEOUT_S = 2         # after quitting, wait this long for the FIN
 RECV_BUFSIZE = 4096
@@ -35,12 +55,14 @@ QUIT_WORDS = ("quit", "exit", "q")
 HELP_WORDS = ("help", "h", "?")
 MOVE_RE = re.compile(r"\s*(-?\d{1,3})\s*[,\s]\s*(-?\d{1,3})\s*")
 
-HELP_TEXT = """\
+HELP_TEXT = f"""\
 Commands:
   row col   place your symbol, e.g. '1 2' = row 1, column 2 (0-2)
   board     show the board again
   help      show this help
-  quit      leave the game (your opponent wins if a game is running)"""
+  quit      leave the game (your opponent wins if a game is running)
+  Ctrl-C    drop the connection; run the client again with the same name
+            within {RECONNECT_GRACE_S} s to rejoin your game"""
 
 FORFEIT_TEXT = {
     "DISCONNECT": "they quit",
@@ -168,6 +190,36 @@ def prompt_alias() -> str | None:
             "(no spaces).")
 
 
+def session_token(server: str, alias: str) -> str:
+    """The secret session token for alias on server, created on first use.
+
+    Tokens are kept in SESSION_FILE (mode 0600), keyed by "ip:port/alias", so
+    a client started again after a crash presents the same token.  If the
+    file cannot be written the token still works for this run.
+    """
+    key = f"{server}/{alias}"
+    try:
+        with open(SESSION_FILE, encoding="utf-8") as handle:
+            tokens = json.load(handle)
+    except (OSError, ValueError):
+        tokens = {}
+    if not isinstance(tokens, dict):
+        tokens = {}
+    token = tokens.get(key)
+    if is_valid_token(token):
+        return token
+    token = secrets.token_hex(16)               # 128 random bits
+    tokens[key] = token
+    try:
+        fd = os.open(SESSION_FILE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC,
+                     0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(tokens, handle)
+    except OSError:
+        pass
+    return token
+
+
 # ---- Game session -----------------------------------------------------------
 
 class SessionEnded(Exception):
@@ -190,7 +242,8 @@ class GameView:
         self.alias = None           # our registered player_id
         self.role = None            # "PLAYER_1" or "PLAYER_2"
         self.players = {}           # role -> {"player_id", "symbol"}
-        self.phase = "CONNECTING"   # CONNECTING, LOBBY, PLAYING, GAME_OVER
+        # CONNECTING, LOBBY, PLAYING, PAUSED (opponent dropped), GAME_OVER
+        self.phase = "CONNECTING"
         self.board = [[EMPTY] * 3 for _ in range(3)]
         self.current_turn = None
         self.scores = {}
@@ -201,8 +254,9 @@ class GameView:
 class GameClient:
     """One connection: registration, drawing the game, and player input."""
 
-    def __init__(self, sock: socket.socket) -> None:
+    def __init__(self, sock: socket.socket, server: str = "local") -> None:
         self.sock = sock
+        self.server = server        # "ip:port", the key for session tokens
         self.reader = FrameReader()
         self.inbox = []             # decoded messages; main thread only
         self.send_lock = threading.Lock()
@@ -223,12 +277,18 @@ class GameClient:
                 self.handle(self.next_message())
         except SessionEnded as end:
             return end.code
-        except KeyboardInterrupt:
-            say("", "Leaving the game...")
-            self.leave("Player pressed Ctrl-C")
-            self.wait_for_close()
-            say("You left the game. Goodbye!")
-            return 0
+        except KeyboardInterrupt:               # abrupt exit: no DISCONNECT
+            self.abort()
+            with self.view.lock:
+                in_game = self.view.phase in ("PLAYING", "PAUSED")
+            if in_game:
+                say("", "[Ctrl-C] Connection dropped abruptly (TCP reset).",
+                    "Your game is held on the server. Run the client again "
+                    f"with the same name within {RECONNECT_GRACE_S} s to "
+                    "rejoin it.")
+            else:
+                say("", "[Ctrl-C] Connection closed. Goodbye!")
+            return 130
         except FrameTooLarge:
             say("[ERROR] The server sent an oversized frame. Disconnecting.")
             return 1
@@ -236,7 +296,9 @@ class GameClient:
             if self.quitting.is_set():
                 say("You left the game. Goodbye!")
                 return 0
-            say("", "[ERROR] The connection to the server was lost.")
+            say("", "[ERROR] The connection to the server was lost.",
+                "If the server is still running, run the client again with "
+                f"the same name within {RECONNECT_GRACE_S} s to rejoin.")
             return 1
         finally:
             self.sock.close()
@@ -279,15 +341,18 @@ class GameClient:
             alias = prompt_alias()
             if alias is None:
                 return False
-            self.send(build_connect(alias))
+            self.send(build_connect(alias, session_token(self.server, alias)))
             while True:                         # wait for the server's reply
                 msg = self.next_message()
                 msg_type, payload = msg["msg_type"], msg["payload"]
-                if msg_type in ("LOBBY_WAIT", "GAME_START"):
+                if msg_type in ("LOBBY_WAIT", "GAME_START", "STATE_RESUME"):
                     with self.view.lock:
                         self.view.alias = alias
                     self.inbox.insert(0, msg)   # drawn by the receive loop
-                    say(f"Registered with the server as '{alias}'.")
+                    if msg_type == "STATE_RESUME":
+                        say(f"Reconnected to the server as '{alias}'.")
+                    else:
+                        say(f"Registered with the server as '{alias}'.")
                     return True
                 if msg_type == "ERROR":         # NAME_TAKEN, INVALID_NAME...
                     say(f"[Server] {payload['code']}: {payload['message']}")
@@ -321,6 +386,19 @@ class GameClient:
         except OSError:
             pass
 
+    def abort(self) -> None:
+        """Ctrl-C: make close() send a TCP reset instead of a FIN.
+
+        SO_LINGER with a zero timeout discards anything unsent and resets
+        the connection, exactly like a crashed program.  The server sees
+        ConnectionResetError and keeps the game for a reconnect.
+        """
+        try:
+            self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER,
+                                 struct.pack("ii", 1, 0))
+        except OSError:
+            pass
+
     # ---- Drawing server messages (main thread) ----------------------------
 
     def handle(self, msg: dict) -> None:
@@ -328,6 +406,7 @@ class GameClient:
             "LOBBY_WAIT": self.on_lobby_wait,
             "GAME_START": self.on_game_start,
             "STATE_UPDATE": self.on_state_update,
+            "STATE_RESUME": self.on_state_resume,
             "ERROR": self.on_error,
             "GAME_OVER": self.on_game_over,
         }
@@ -362,6 +441,9 @@ class GameClient:
             "=" * 52)
 
     def on_state_update(self, p: dict) -> None:
+        if p.get("waiting_for") is not None:    # opponent dropped: paused
+            self.on_paused(p)
+            return
         with self.view.lock:
             v = self.view
             v.board = p["board"]
@@ -377,6 +459,49 @@ class GameClient:
                 lines.append(f"{who} played {last['symbol']} at row "
                              f"{last['row']}, col {last['col']}.")
             lines += [render_board(v.board), self.score_line()]
+            if v.current_turn is not None:
+                lines.append(self.turn_status())
+        say(*lines)
+
+    def on_paused(self, p: dict) -> None:
+        """STATE_UPDATE with waiting_for: the opponent's connection dropped."""
+        with self.view.lock:
+            v = self.view
+            v.phase = "PAUSED"
+            v.board = p["board"]
+            v.current_turn = p["current_turn"]
+            v.scores = p["scores"]
+            v.draws = p["draws"]
+            v.move_pending = False
+            lines = ["", f"[Paused] {p['message']}",
+                     f"The game is on hold for up to {p['reconnect_in_s']} s "
+                     f"while {p['waiting_for']} reconnects. Nothing is lost:",
+                     render_board(v.board), self.score_line()]
+        say(*lines)
+
+    def on_state_resume(self, p: dict) -> None:
+        """STATE_RESUME: a dropped player is back; redraw the whole game."""
+        with self.view.lock:
+            v = self.view
+            v.phase = "PLAYING"
+            v.role = p["your_role"]
+            v.players = p["players"]
+            v.board = p["board"]
+            v.current_turn = p["current_turn"]
+            v.scores = p["scores"]
+            v.draws = p["draws"]
+            v.move_pending = False
+            me = v.players[v.role]
+            them = v.players[other_role(v.role)]
+            who = ("You are" if p["resumed_player"] == v.alias
+                   else f"{p['resumed_player']} is")
+            lines = ["", "=" * 52,
+                     f" GAME {p['game_number']} RESUMED: {who} back. "
+                     f"{me['player_id']} ({me['symbol']}) vs "
+                     f"{them['player_id']} ({them['symbol']})",
+                     f" Move {p['move_number']}; the board, scores, and turn "
+                     "were kept by the server.",
+                     "=" * 52, render_board(v.board), self.score_line()]
             if v.current_turn is not None:
                 lines.append(self.turn_status())
         say(*lines)
@@ -491,6 +616,9 @@ class GameClient:
     def move_problem(self) -> str | None:
         """Why a move cannot be sent now (caller holds view.lock)."""
         v = self.view
+        if v.phase == "PAUSED":
+            return ("The game is paused until your opponent reconnects. "
+                    "Please wait...")
         if v.phase != "PLAYING" or v.current_turn is None:
             return "No game is in progress right now."
         if v.move_pending:
@@ -510,7 +638,7 @@ def main(argv: list[str] | None = None) -> int:
     sock = connect_to_server(args.host, server_ip, args.port)
     say(f"Connected to {args.host} ({server_ip}) on TCP port {args.port}.",
         "Type 'help' at any time to see the commands.")
-    return GameClient(sock).run()
+    return GameClient(sock, f"{server_ip}:{args.port}").run()
 
 
 if __name__ == "__main__":

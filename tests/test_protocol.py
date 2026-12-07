@@ -7,9 +7,10 @@ import unittest
 from framing import MAX_FRAME_BYTES, FrameReader, FrameTooLarge, encode_frame
 from protocol import (ProtocolError, build_connect, build_disconnect,
                       build_error, build_game_over, build_game_start,
-                      build_lobby_wait, build_move, build_state_update,
-                      is_valid_alias, parse_frame, validate_envelope,
-                      validate_payload, validate_server_message)
+                      build_lobby_wait, build_move, build_state_resume,
+                      build_state_update, is_valid_alias, parse_frame,
+                      validate_envelope, validate_payload,
+                      validate_server_message)
 from tests import blueprint
 
 
@@ -18,7 +19,7 @@ def rebuild(msg: dict) -> dict:
     p, ts = msg.get("payload", {}), msg["timestamp"]
     msg_type = msg["msg_type"]
     if msg_type == "CONNECT":
-        return build_connect(msg["player_id"], ts=ts)
+        return build_connect(msg["player_id"], p.get("session_token"), ts=ts)
     if msg_type == "LOBBY_WAIT":
         return build_lobby_wait(p["message"], ts=ts)
     if msg_type == "GAME_START":
@@ -32,7 +33,18 @@ def rebuild(msg: dict) -> dict:
     if msg_type == "STATE_UPDATE":
         return build_state_update(p["board"], p["current_turn"],
                                   p["move_number"], p["last_move"],
-                                  p["scores"], p["draws"], ts=ts)
+                                  p["scores"], p["draws"],
+                                  waiting_for=p.get("waiting_for"),
+                                  reconnect_in_s=p.get("reconnect_in_s"),
+                                  message=p.get("message"), ts=ts)
+    if msg_type == "STATE_RESUME":
+        return build_state_resume(
+            p["game_number"], p["your_role"],
+            p["players"]["PLAYER_1"]["player_id"],
+            p["players"]["PLAYER_2"]["player_id"], p["board"],
+            p["current_turn"], p["move_number"], p["last_move"],
+            p["scores"], p["draws"], p["turn_timeout_s"],
+            p["resumed_player"], ts=ts)
     if msg_type == "ERROR":
         return build_error(p["code"], p["message"], p["ref_msg_type"],
                            p["fatal"], ts=ts)
@@ -99,7 +111,7 @@ class EncodingTests(unittest.TestCase):
 
     def test_section_4_wire_forms(self):
         forms = blueprint.wire_forms()
-        self.assertEqual(len(forms), 10)
+        self.assertEqual(len(forms), 13)
         for expected in forms:
             with self.subTest(expected[:40]):
                 msg = json.loads(expected)
@@ -187,6 +199,15 @@ class ParserTests(unittest.TestCase):
         self.assertEqual(validate_envelope(build_connect("Bob"), None),
                          "CONNECT")
 
+    def test_connect_session_token(self):
+        good = build_connect("Bob", "0123456789abcdef0123456789abcdef")
+        self.assertEqual(validate_payload(good)["session_token"],
+                         "0123456789abcdef0123456789abcdef")
+        self.assertEqual(validate_payload(build_connect("Bob")), {})
+        for bad in ("short", "x" * 65, "has space 0123456789", 12345):
+            msg = dict(good, payload={"session_token": bad})
+            self.assert_code("INVALID_FIELD", validate_payload, msg)
+
     def test_move_payload_types(self):
         for payload in ({"row": "0", "col": 1}, {"row": True, "col": 1},
                         {"row": 0}, {"row": 1.0, "col": 1}):
@@ -242,6 +263,10 @@ class ServerMessageTests(unittest.TestCase):
                             5, ts=1),
             {"msg_type": "MOVE", "player_id": "SERVER", "payload": {},
              "timestamp": 1},
+            dict(good, payload=dict(good["payload"], waiting_for=7)),
+            build_state_resume(1, "PLAYER_3", "Alice", "Bob",
+                               [["-"] * 3] * 3, "Alice", 0, None, {}, 0, 60,
+                               "Alice", ts=1),
         ]
         for msg in broken:
             with self.subTest(msg):

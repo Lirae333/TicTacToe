@@ -109,10 +109,15 @@ class Server:
         self.clients.append(client)
         return client
 
-    def join(self, alias: str) -> WireClient:
+    def join(self, alias: str, token: str | None = "default") -> WireClient:
+        """Connect and send CONNECT.  By default each alias always uses
+        the same session token, like a real client reading its token file.
+        """
+        if token == "default":
+            token = f"token_{alias}_0123456789abcdef"
         client = self.connect()
         client.alias = alias
-        client.send(build_connect(alias))
+        client.send(build_connect(alias, token))
         return client
 
     def start_game(self, first: str = "Alice",
@@ -157,6 +162,14 @@ class ServerTestCase(unittest.TestCase):
         self.play([(alice, 0, 0), (bob, 1, 0), (alice, 0, 1), (bob, 1, 1),
                    (alice, 0, 2)], alice, bob)
         return [client.expect("GAME_OVER") for client in (alice, bob)]
+
+    def assert_paused(self, client, dropped: str) -> dict:
+        """client is told the game is on hold until dropped reconnects."""
+        state = client.expect("STATE_UPDATE")
+        self.assertEqual(state["waiting_for"], dropped)
+        self.assertEqual(state["message"],
+                         f"{dropped} disconnected. Waiting for reconnect...")
+        return state
 
     def assert_forfeit(self, winner, loser_alias: str, reason: str) -> None:
         over = winner.expect("GAME_OVER")
@@ -312,25 +325,29 @@ class DisconnectTests(ServerTestCase):
                          {"Alice": 0, "Carol": 0})
         carol.expect("GAME_START")
 
-    def test_closing_without_disconnect_is_connection_lost(self):
-        server = self.make_server()
+    def test_closing_without_disconnect_pauses_then_forfeits(self):
+        server = self.make_server(reconnect_grace_s=1)
         alice, bob = server.start_game()
         bob.close()                                     # TCP FIN
-        self.assert_forfeit(alice, "Bob", "CONNECTION_LOST")
+        self.assert_paused(alice, "Bob")
+        self.assert_forfeit(alice, "Bob", "CONNECTION_LOST")   # after 1 s
 
-    def test_tcp_reset_is_connection_lost(self):
-        server = self.make_server()
+    def test_tcp_reset_pauses_then_forfeits(self):
+        server = self.make_server(reconnect_grace_s=1)
         alice, bob = server.start_game()
         bob.abort()                                     # TCP RST
+        self.assert_paused(alice, "Bob")
         self.assert_forfeit(alice, "Bob", "CONNECTION_LOST")
 
     def test_partial_frame_at_eof_is_never_applied(self):
-        server = self.make_server()
+        server = self.make_server(reconnect_grace_s=1)
         alice, bob = server.start_game()
         self.play([(alice, 1, 1)], alice, bob)
         bob.send_raw(b'{"msg_type":"MOVE","player_id":"Bob","pay')
         bob.close()
-        self.assert_forfeit(alice, "Bob", "CONNECTION_LOST")   # no update
+        state = self.assert_paused(alice, "Bob")
+        self.assertEqual(state["move_number"], 1)       # the move was dropped
+        self.assert_forfeit(alice, "Bob", "CONNECTION_LOST")
 
     def test_turn_timeout_forfeits_the_silent_player(self):
         server = self.make_server(turn_timeout_s=1)
@@ -362,6 +379,114 @@ class DisconnectTests(ServerTestCase):
         for client in (alice, bob):
             client.expect_error("SERVER_SHUTDOWN", fatal=True)
             client.assert_closed()
+
+
+class ReconnectTests(ServerTestCase):
+    """Sprint 5: stateful disconnect and reconnect recovery."""
+
+    def test_reconnect_resumes_board_scores_and_turn_without_loss(self):
+        server = self.make_server(next_game_delay_s=1)
+        alice, bob = server.start_game()
+        self.win_for_alice(alice, bob)                  # scores 1-0
+        for client in (alice, bob):                     # game 2: Bob first
+            client.expect("GAME_START")
+            client.expect("STATE_UPDATE")
+        self.play([(bob, 1, 1), (alice, 0, 0), (bob, 2, 2)], alice, bob)
+        alice.abort()                       # Ctrl-C: TCP reset, Alice's turn
+        held = self.assert_paused(bob, "Alice")
+        self.assertEqual(held["current_turn"], "Alice")
+        bob.send(build_move("Bob", 0, 2))               # nobody may move
+        bob.expect_error("UNEXPECTED_MESSAGE")
+
+        alice2 = server.join("Alice")                   # same name again
+        expected_board = [["X", "-", "-"], ["-", "O", "-"], ["-", "-", "O"]]
+        for client, role in ((alice2, "PLAYER_1"), (bob, "PLAYER_2")):
+            resume = client.expect("STATE_RESUME")
+            self.assertEqual(resume["your_role"], role)
+            self.assertEqual(resume["resumed_player"], "Alice")
+            self.assertEqual(resume["game_number"], 2)
+            self.assertEqual(resume["board"], expected_board)
+            self.assertEqual(resume["move_number"], 3)
+            self.assertEqual(resume["current_turn"], "Alice")
+            self.assertEqual(resume["scores"], {"Alice": 1, "Bob": 0})
+            self.assertEqual(resume["players"]["PLAYER_1"]["player_id"],
+                             "Alice")
+        self.play([(alice2, 0, 1)], alice2, bob)        # play goes on
+        bob.send(build_move("Bob", 1, 0))
+        for client in (alice2, bob):
+            state = client.expect("STATE_UPDATE")
+            self.assertEqual(state["move_number"], 5)
+            self.assertEqual(state["current_turn"], "Alice")
+
+    def test_eof_without_disconnect_also_keeps_the_game(self):
+        server = self.make_server()
+        alice, bob = server.start_game()
+        self.play([(alice, 1, 1)], alice, bob)
+        bob.close()                                     # FIN, no DISCONNECT
+        self.assert_paused(alice, "Bob")
+        bob2 = server.join("Bob")
+        self.assertEqual(bob2.expect("STATE_RESUME")["move_number"], 1)
+        self.assertEqual(alice.expect("STATE_RESUME")["current_turn"], "Bob")
+
+    def test_only_the_dropped_player_can_take_the_seat(self):
+        server = self.make_server()
+        alice, bob = server.start_game()
+        bob.abort()
+        self.assert_paused(alice, "Bob")
+        carol = server.join("Carol")
+        carol.expect_error("ROOM_FULL", fatal=True)
+        carol.assert_closed()
+        alice.assert_silent()                           # still paused
+
+    def test_remaining_player_quitting_abandons_the_paused_match(self):
+        server = self.make_server()
+        alice, bob = server.start_game()
+        bob.abort()
+        self.assert_paused(alice, "Bob")
+        alice.send(build_disconnect("Alice", "Player quit"))
+        alice.assert_closed()
+        bob2 = server.join("Bob")                       # the match is gone
+        bob2.expect("LOBBY_WAIT")
+
+    def test_reconnect_with_the_token_replaces_a_stale_connection(self):
+        server = self.make_server()
+        alice, bob = server.start_game()
+        bob2 = server.join("Bob")       # the server never saw bob's reset
+        bob.assert_closed()
+        self.assert_paused(alice, "Bob")
+        self.assertEqual(alice.expect("STATE_RESUME")["resumed_player"],
+                         "Bob")
+        self.assertEqual(bob2.expect("STATE_RESUME")["your_role"],
+                         "PLAYER_2")
+
+    def test_hijack_of_a_held_seat_is_denied(self):
+        """Only the dropped player's session token reclaims the seat."""
+        server = self.make_server()
+        alice, bob = server.start_game()
+        self.play([(alice, 1, 1)], alice, bob)
+        bob.abort()
+        self.assert_paused(alice, "Bob")
+        for token in ("token_mallory_0123456789", None):  # wrong, missing
+            thief = server.join("Bob", token=token)
+            thief.expect_error("RECONNECT_DENIED", fatal=True)
+            thief.assert_closed()
+        alice.assert_silent()                           # still paused
+        bob2 = server.join("Bob")                       # the real Bob
+        self.assertEqual(bob2.expect("STATE_RESUME")["move_number"], 1)
+        self.assertEqual(alice.expect("STATE_RESUME")["current_turn"], "Bob")
+
+    def test_live_seat_cannot_be_taken_without_the_token(self):
+        server = self.make_server()
+        alice, bob = server.start_game()
+        thief = server.join("Bob", token="token_mallory_0123456789")
+        thief.expect_error("ROOM_FULL", fatal=True)
+        self.play([(alice, 0, 0)], alice, bob)          # game unaffected
+
+    def test_quit_is_still_an_immediate_forfeit(self):
+        server = self.make_server()
+        alice, bob = server.start_game()
+        bob.send(build_disconnect("Bob", "Player quit"))
+        self.assert_forfeit(alice, "Bob", "DISCONNECT")
 
 
 class ConcurrencyTest(ServerTestCase):

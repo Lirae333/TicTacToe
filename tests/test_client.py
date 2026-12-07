@@ -3,11 +3,15 @@ from __future__ import annotations
 
 import contextlib
 import io
+import os
 import socket
+import tempfile
 import unittest
+from unittest import mock
 
+import client
 from client import GameClient, parse_move, render_board, resolve_server
-from protocol import build_game_start, build_state_update
+from protocol import build_game_start, build_state_update, is_valid_token
 
 
 class DnsTests(unittest.TestCase):
@@ -25,6 +29,21 @@ class DnsTests(unittest.TestCase):
     def test_hostname_is_resolved_not_hardcoded(self):
         self.assertEqual(resolve_server("localhost"), "127.0.0.1")
         self.assertEqual(resolve_server("127.0.0.1"), "127.0.0.1")
+
+
+class SessionTokenTests(unittest.TestCase):
+
+    def test_token_is_random_saved_privately_and_reused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "session.json")
+            with mock.patch.object(client, "SESSION_FILE", path):
+                first = client.session_token("192.168.20.100:5457", "Alice")
+                again = client.session_token("192.168.20.100:5457", "Alice")
+                other = client.session_token("192.168.20.100:5457", "Bob")
+            self.assertTrue(is_valid_token(first))
+            self.assertEqual(first, again)          # survives a restart
+            self.assertNotEqual(first, other)       # one secret per name
+            self.assertEqual(os.stat(path).st_mode & 0o777, 0o600)
 
 
 class InputTests(unittest.TestCase):

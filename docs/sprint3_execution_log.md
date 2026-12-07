@@ -48,7 +48,7 @@ In total, 8 moves were accepted across the two games (the requirement is at leas
 
 ## 2. Server Console
 
-Each line shows the time, the **thread** that did the work, and the event. `<-` is a message received, `->` is a message sent (`-> Alice, Bob` is one broadcast to both players), and `FSM Tn` is a state transition from the [FSM specification](fsm_specification.md#22-state-transition-table). Both session threads appear, along with the main thread and the next-game timer thread.
+Each line shows the time, the **thread** that did the work, and the event. `<-` is a message received, `->` is a message sent (`-> Alice, Bob` is one broadcast to both players), and `FSM Tn` is a state transition from the [FSM specification](../sprint_1_fsm.md#22-state-transition-table). Both session threads appear, along with the main thread and the next-game timer thread.
 
 ```
 $ python3 server.py -p 5457

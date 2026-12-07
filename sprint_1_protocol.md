@@ -4,13 +4,13 @@
 |---|---|
 | **Project** | CS 457 Networked Tic-Tac-Toe |
 | **Author** | Evan Lira |
-| **Protocol version** | 1.2 |
-| **Last updated** | 2026-10-04 |
+| **Protocol version** | 1.3 (Sprint 5: stateful reconnect, §4.9 and §7.7) |
+| **Last updated** | 2026-12-06 |
 | **Transport** | TCP (one long-lived connection per client) |
 | **Serialization** | JSON, UTF-8 |
 | **Framing** | Option A: newline-delimited JSON (`\n`, byte `0x0A`) |
 | **SOW reference** | §2 Application-Layer Messaging Protocol Blueprint (Sprint 1) |
-| **Companion documents** | [`fsm_specification.md`](fsm_specification.md) (server state machine) · [`ai_prompts.md`](ai_prompts.md) (AI prompting & constraint strategy) · [`concurrency_design.md`](concurrency_design.md) (server concurrency, Sprint 2) |
+| **Companion documents** | [`sprint_1_fsm.md`](sprint_1_fsm.md) (server state machine) · [`docs/ai_prompts.md`](docs/ai_prompts.md) (AI prompting & constraint strategy) · [`sprint_2_concurrency.md`](sprint_2_concurrency.md) (server concurrency, Sprint 2) |
 
 ---
 
@@ -31,15 +31,15 @@
 
 | # | Deliverable | File |
 |---|---|---|
-| 1 | Application Protocol Blueprint | `docs/protocol_blueprint.md` (this file) |
-| 2 | Game State Machine (FSM) Specification | [`docs/fsm_specification.md`](fsm_specification.md) |
-| 3 | AI Prompting & Constraint Strategy | [`docs/ai_prompts.md`](ai_prompts.md) |
+| 1 | Application Protocol Blueprint | `sprint_1_protocol.md` (this file) |
+| 2 | Game State Machine (FSM) Specification | [`sprint_1_fsm.md`](sprint_1_fsm.md) |
+| 3 | AI Prompting & Constraint Strategy | [`docs/ai_prompts.md`](docs/ai_prompts.md) |
 
 ### Sprint 1 Requirements Traceability
 
 | Sprint 1 requirement | Where it is met |
 |---|---|
-| Design the protocol and FSM before writing application code | This document and [`fsm_specification.md`](fsm_specification.md) |
+| Design the protocol and FSM before writing application code | This document and [`sprint_1_fsm.md`](sprint_1_fsm.md) |
 | **2.1** Transport protocol: TCP | [§2.1](#21-transport--serialization) |
 | **2.1** Serialization format: structured JSON | [§2.1](#21-transport--serialization), [§3](#3-common-message-envelope--data-types) |
 | **2.1** Deterministic framing rule that handles coalescing and fragmentation | [§2.2](#22-the-framing-rule)–[§2.4](#24-receiver-rules); worked cases in [§8.4](#84-coalescing--fragmentation-how-the-receiver-buffer-evolves) |
@@ -48,9 +48,9 @@
 | **2.2** Exact message structures for all eight message types | [§4](#4-message-structures) |
 | Explicit message schemas | [§3](#3-common-message-envelope--data-types), [§4](#4-message-structures) |
 | Complete field specifications and data types for all message types, including `DISCONNECT` / forfeit management | [§3](#3-common-message-envelope--data-types), [§4](#4-message-structures), [§7](#7-disconnect--forfeit-management) |
-| **2.3** Server-side FSM in Mermaid `stateDiagram-v2`: valid moves, invalid moves, disconnects | [`fsm_specification.md`](fsm_specification.md) (summary in [§6](#6-game-state-machine-summary)) |
-| **2.4** Connection termination & socket lifecycle | [§7](#7-disconnect--forfeit-management) (protocol behavior), [`fsm_specification.md` §5](fsm_specification.md#5-connection-termination--socket-lifecycle) (detection and handling) |
-| Show how AI assistants are prompted and constrained to follow this blueprint | [`ai_prompts.md`](ai_prompts.md) |
+| **2.3** Server-side FSM in Mermaid `stateDiagram-v2`: valid moves, invalid moves, disconnects | [`sprint_1_fsm.md`](sprint_1_fsm.md) (summary in [§6](#6-game-state-machine-summary)) |
+| **2.4** Connection termination & socket lifecycle | [§7](#7-disconnect--forfeit-management) (protocol behavior), [`sprint_1_fsm.md` §5](sprint_1_fsm.md#5-connection-termination--socket-lifecycle) (detection and handling) |
+| Show how AI assistants are prompted and constrained to follow this blueprint | [`docs/ai_prompts.md`](docs/ai_prompts.md) |
 
 ---
 
@@ -62,6 +62,7 @@
 - **Match vs. game:** a *match* is the series of games played by the same two players. Scores belong to the match and reset when a new opponent joins. A *game* is one board, from empty to win, draw, or forfeit.
 - **Turn order (SOW §1.2):** who moves first in game 1 is random. After that it alternates every game.
 - **Reset or quit (SOW §1.2):** after a win or draw, the server starts the next game automatically after `NEXT_GAME_DELAY_S`. A player who wants to stop sends `DISCONNECT`.
+- **Reconnect (Sprint 5, §7.7):** if a player's connection drops in the middle of a game without a `DISCONNECT`, the server keeps the game and holds the seat for `RECONNECT_GRACE_S`. The player rejoins by sending `CONNECT` with the same alias, and both players receive `STATE_RESUME`.
 
 ### 1.1 Protocol Constants
 
@@ -70,11 +71,12 @@
 | `DEFAULT_PORT` | `5457/tcp` | Can be overridden on the command line; client connects to `server.lira.edu:5457` |
 | `ENCODING` | UTF-8 | All bytes on the wire |
 | `DELIMITER` | `0x0A` (`\n`) | Terminates every message |
-| `MAX_FRAME_BYTES` | `4096` | Includes the trailing `\n`. The largest real message is 275 bytes. |
+| `MAX_FRAME_BYTES` | `4096` | Includes the trailing `\n`. The largest real message (a `STATE_RESUME` with two 16-character aliases) is 593 bytes. |
 | `PLAYER_ID_PATTERN` | `^[A-Za-z0-9_-]{1,16}$` | Player aliases |
 | `SERVER_ID` | `"SERVER"` | Reserved `player_id` used on every server→client message |
 | `TURN_TIMEOUT_S` | `60` | Active player must move within this window (§7.4) |
 | `NEXT_GAME_DELAY_S` | `5` | Pause between `GAME_OVER` and the next `GAME_START` (§7.4) |
+| `RECONNECT_GRACE_S` | `60` | How long a dropped player's seat and game are held for a reconnect (§7.7) |
 
 ---
 
@@ -276,7 +278,7 @@ Row 0 is the top and column 0 is the left:
 
 ## 4. Message Structures
 
-This section defines the exact structure of every message exchanged between the clients and the server. There are exactly eight message types:
+This section defines the exact structure of every message exchanged between the clients and the server. There are nine message types: the eight from Sprint 1 and `STATE_RESUME`, added in Sprint 5 for reconnects.
 
 | # | Message Type | Direction | Purpose & Description | Delivery | Payload fields | Spec |
 |---|---|---|---|---|---|---|
@@ -288,6 +290,7 @@ This section defines the exact structure of every message exchanged between the 
 | 6 | `ERROR` | Server → Client | Server notifies the client of an out-of-turn move, invalid coordinates, or a malformed message. | Unicast to the offender | `code`, `message`, `ref_msg_type`, `fatal` | [§4.6](#46-error) |
 | 7 | `DISCONNECT` | Client → Server | Client notifies the server of an intentional departure/quit. | — | `reason` *(optional)* | [§4.7](#47-disconnect) |
 | 8 | `GAME_OVER` | Server → Clients | Server broadcasts the final game outcome (Winner / Draw / Forfeit) and final scores. | Broadcast to players still connected | `result`, `winner`, `winning_line`, `forfeit_reason`, `scores`, `draws`, `next_game_in_s` | [§4.8](#48-game_over) |
+| 9 | `STATE_RESUME` | Server → Clients | A dropped player has reconnected; the held game continues. Carries the whole game so a fresh client can redraw it. | Unicast to each player (rejoining player first) | `game_number`, `your_role`, `players`, `board`, `current_turn`, `move_number`, `last_move`, `scores`, `draws`, `turn_timeout_s`, `resumed_player`, `message` | [§4.9](#49-state_resume) |
 
 Each subsection below gives the envelope values, every payload field (type, whether it is required, and its allowed values), an exact example, and the same message in its single-line wire form. The pretty-printed examples are for readability. **On the wire, every message is compact JSON on one line followed by `\n`** (see §2 and §8).
 
@@ -301,7 +304,11 @@ Each subsection below gives the envelope values, every payload field (type, whet
 |---|---|
 | `msg_type` | `"CONNECT"` |
 | `player_id` | The alias the client wants to use (`PlayerId`) |
-| `payload` | Leave it out or send `{}`. There are no payload fields. |
+| `payload` | Optional. Leave it out, send `{}`, or send the `session_token` below. |
+
+| Payload field | Type | Required | Constraints | Description |
+|---|---|---|---|---|
+| `session_token` | `string` | No (Sprint 5) | `^[A-Za-z0-9_-]{16,64}$` | The client's secret for reconnecting. The client creates it at random (128 bits) the first time it uses an alias with a server, and stores it locally. The server binds it to the seat. After a drop, only a `CONNECT` with the **same** token can take the seat back (§7.7). The server never logs it. Without a token, a player can play normally but cannot reconnect. |
 
 **Exact structure:**
 
@@ -319,6 +326,14 @@ Each subsection below gives the envelope values, every payload field (type, whet
 {"msg_type":"CONNECT","player_id":"Alice","timestamp":1727000000}\n
 ```
 
+With a session token, as the Sprint 5 client sends it:
+
+**Wire form:**
+
+```
+{"msg_type":"CONNECT","player_id":"Bob","payload":{"session_token":"4f1c9a2e7b3d5068e9a1c2b3d4e5f607"},"timestamp":1727000004}\n
+```
+
 **Client behavior before sending:** strip the typed alias and check it against `PLAYER_ID_PATTERN`. If it fails (for example it contains a space or newline), ask the user again without sending anything (§2.5).
 
 **Server response:**
@@ -330,6 +345,8 @@ Each subsection below gives the envelope values, every payload field (type, whet
 | Alias fails `PLAYER_ID_PATTERN` or is `SERVER` | `ERROR INVALID_NAME` (not fatal; the client may send `CONNECT` again) |
 | Alias already used by the other player | `ERROR NAME_TAKEN` (not fatal; the client may send `CONNECT` again) |
 | Two players already registered | `ERROR ROOM_FULL` (**fatal**; the connection is closed) |
+| The alias's seat is held for a reconnect, and the token matches | `STATE_RESUME` to the sender, then to the opponent (§4.9, §7.7) |
+| The alias's seat is held for a reconnect, but the token is missing or wrong | `ERROR RECONNECT_DENIED` (**fatal**); the seat stays held for the real player |
 
 ---
 
@@ -518,6 +535,24 @@ Each `STATE_UPDATE` describes the whole game screen on its own: board, scores, a
 
 **Client behavior:** redraw the board and scoreboard. If `current_turn` is this client's alias, ask the user for a move. Otherwise show "Waiting for <opponent>...".
 
+#### 4.5.1 Paused form (Sprint 5)
+
+When the opponent's connection drops in the middle of a game (§7.7), the remaining player receives one `STATE_UPDATE` with three extra fields. The board, turn, and scores are the ones the server is holding. No moves are accepted until `STATE_RESUME` (§4.9) or `GAME_OVER` arrives.
+
+| Payload field | Type | Required | Constraints | Description |
+|---|---|---|---|---|
+| `waiting_for` | `PlayerId` | Only in the paused form | — | The player whose connection dropped |
+| `reconnect_in_s` | `integer` | Only in the paused form | `RECONNECT_GRACE_S` | How long the seat is held |
+| `message` | `string` | Only in the paused form | ≤ `MAX_TEXT_LEN` | `"<alias> disconnected. Waiting for reconnect..."` |
+
+**Wire form:**
+
+```
+{"msg_type":"STATE_UPDATE","player_id":"SERVER","payload":{"board":[["X","O","-"],["-","X","-"],["-","-","-"]],"current_turn":"Bob","move_number":3,"last_move":{"player_id":"Alice","symbol":"X","row":1,"col":1},"scores":{"Alice":0,"Bob":0},"draws":0,"waiting_for":"Bob","reconnect_in_s":60,"message":"Bob disconnected. Waiting for reconnect..."},"timestamp":1727000026}\n
+```
+
+**Client behavior:** show the message and the held board, and block move input until the game resumes.
+
 ---
 
 ### 4.6 `ERROR`
@@ -667,6 +702,42 @@ The server never sends `DISCONNECT`. When the server itself ends a connection (t
 
 ---
 
+### 4.9 `STATE_RESUME`
+
+**Direction:** Server → Clients (unicast to each player; `your_role` differs)  ·  **Sent:** when a dropped player reconnects within `RECONNECT_GRACE_S` (§7.7), first to the rejoining player, then to the opponent
+
+The rejoining client has lost all of its state, so this one message carries everything `GAME_START` and `STATE_UPDATE` carry. It replies to the rejoining player's `CONNECT` in place of `LOBBY_WAIT`/`GAME_START`.
+
+| Envelope field | Value |
+|---|---|
+| `msg_type` | `"STATE_RESUME"` |
+| `player_id` | `"SERVER"` |
+
+| Payload field | Type | Required | Constraints | Description |
+|---|---|---|---|---|
+| `game_number` | `integer` | Yes | ≥ 1 | The game being resumed |
+| `your_role` | `Role` | Yes | `"PLAYER_1"` / `"PLAYER_2"` | Recipient's role (unchanged by the reconnect) |
+| `players` | `object` | Yes | same as `GAME_START` | Both players' aliases and symbols |
+| `board` | `Board` | Yes | 3×3 | The board the server held |
+| `current_turn` | `PlayerId` | Yes | — | Whose turn it is; the turn timer restarts |
+| `move_number` | `integer` | Yes | 0–9 | Moves played so far in this game |
+| `last_move` | `object` or `null` | Yes | as in §4.5 | The last move before the drop |
+| `scores` | `Scores` | Yes | — | Match wins, unchanged by the drop |
+| `draws` | `integer` | Yes | ≥ 0 | Match draws |
+| `turn_timeout_s` | `integer` | Yes | ≥ 0 | As in `GAME_START` |
+| `resumed_player` | `PlayerId` | Yes | — | Who reconnected |
+| `message` | `string` | Yes | ≤ `MAX_TEXT_LEN` | `"<alias> reconnected. Game <n> resumes."` |
+
+**Wire form:**
+
+```
+{"msg_type":"STATE_RESUME","player_id":"SERVER","payload":{"game_number":1,"your_role":"PLAYER_2","players":{"PLAYER_1":{"player_id":"Alice","symbol":"X"},"PLAYER_2":{"player_id":"Bob","symbol":"O"}},"board":[["X","O","-"],["-","X","-"],["-","-","-"]],"current_turn":"Bob","move_number":3,"last_move":{"player_id":"Alice","symbol":"X","row":1,"col":1},"scores":{"Alice":0,"Bob":0},"draws":0,"turn_timeout_s":60,"resumed_player":"Bob","message":"Bob reconnected. Game 1 resumes."},"timestamp":1727000041}\n
+```
+
+**Client behavior:** rebuild the whole view from the message (role, players, board, scores, turn) and continue the game as after a `STATE_UPDATE`.
+
+---
+
 ## 5. Error Codes & Validation Order
 
 ### 5.1 Error Codes
@@ -678,17 +749,18 @@ The server never sends `DISCONNECT`. When the server itself ends a connection (t
 | Invalid coordinates | `CELL_OCCUPIED` | No | Target cell is not `"-"` |
 | Malformed message | `MALFORMED_JSON` | No | Line is not valid UTF-8 or JSON, or is not a JSON object |
 | Malformed message | `INVALID_FIELD` | No | A required field is missing or has the wrong type (e.g. `"row": "1"`) |
-| Malformed message | `UNKNOWN_MSG_TYPE` | No | `msg_type` is not one of the eight types, or is a server→client type sent by a client |
+| Malformed message | `UNKNOWN_MSG_TYPE` | No | `msg_type` is not one of the nine types, or is a server→client type sent by a client |
 | Malformed message | `FRAME_TOO_LARGE` | **Yes** | `MAX_FRAME_BYTES` reached without a `\n` |
 | Identity / registration | `PLAYER_ID_MISMATCH` | No | Envelope `player_id` is not the alias registered to this socket |
 | Identity / registration | `INVALID_NAME` | No | `CONNECT` alias fails `PLAYER_ID_PATTERN` or is `SERVER` |
 | Identity / registration | `NAME_TAKEN` | No | `CONNECT` alias is already used by the other player |
-| Identity / registration | `ROOM_FULL` | **Yes** | `CONNECT` when two players are already registered |
+| Identity / registration | `ROOM_FULL` | **Yes** | `CONNECT` when two players are already registered, including while a dropped player's seat is held (only that player's alias may rejoin, §7.7) |
 | Wrong state | `UNEXPECTED_MESSAGE` | No | Valid message that is not allowed in the current state (see §6.2) |
 | Server-initiated close | `TURN_TIMEOUT` | **Yes** | Active player sent no accepted `MOVE` within `TURN_TIMEOUT_S` (§7.4) |
 | Server-initiated close | `SERVER_SHUTDOWN` | **Yes** | Server is shutting down |
+| Identity / registration | `RECONNECT_DENIED` | **Yes** | `CONNECT` for a seat held for a reconnect, without that player's `session_token` (blocks seat hijacking, §7.7) |
 
-After a fatal error the server closes the socket. If that player was in a game, this counts as a forfeit (`TIMEOUT` for `TURN_TIMEOUT`, otherwise `CONNECTION_LOST`; see §7.1).
+After a fatal error the server closes the socket. If that player was in a game, this counts as a forfeit (`TIMEOUT` for `TURN_TIMEOUT`, otherwise `CONNECTION_LOST`; see §7.1). A fatal error is a deliberate close by the server, so it gets no reconnect grace period.
 
 ### 5.2 Validation Order for an Incoming Message
 
@@ -709,21 +781,21 @@ The server applies these checks in order and stops at the first failure:
 
 ## 6. Game State Machine (summary)
 
-The server-side state engine is specified in full in **[`fsm_specification.md`](fsm_specification.md)**. That file has the Mermaid `stateDiagram-v2` diagrams, the T1–T21 transition table, per-state handling logic, valid and invalid move handling, and connection termination. This section keeps only the protocol-level rules a client can observe.
+The server-side state engine is specified in full in **[`sprint_1_fsm.md`](sprint_1_fsm.md)**. That file has the Mermaid `stateDiagram-v2` diagrams, the T1–T25 transition table, per-state handling logic, valid and invalid move handling, and connection termination. This section keeps only the protocol-level rules a client can observe.
 
 ### 6.1 States at a Glance
 
-`INIT` → `WAITING_FOR_PLAYERS` → `GAME_START` → `PLAYER_TURN` ⇄ `EVALUATE_MOVE` → `CHECK_WIN_DRAW` → `GAME_OVER` → `GAME_START` (next game) or `CLEANUP` → `WAITING_FOR_PLAYERS`.
+`INIT` → `WAITING_FOR_PLAYERS` → `GAME_START` → `PLAYER_TURN` ⇄ `EVALUATE_MOVE` → `CHECK_WIN_DRAW` → `GAME_OVER` → `GAME_START` (next game) or `CLEANUP` → `WAITING_FOR_PLAYERS`. Since Sprint 5, an abrupt drop moves `PLAYER_TURN` → `WAITING_FOR_RECONNECT`, which returns to `PLAYER_TURN` on a reconnect or ends in `GAME_OVER` (forfeit) when the grace period runs out.
 
-Events are only received in `WAITING_FOR_PLAYERS`, `PLAYER_TURN`, and `GAME_OVER`. The other states are transient steps inside a single event ([FSM §1.1](fsm_specification.md#11-states)).
+Events are only received in `WAITING_FOR_PLAYERS`, `PLAYER_TURN`, `WAITING_FOR_RECONNECT`, and `GAME_OVER`. The other states are transient steps inside a single event ([FSM §1.1](sprint_1_fsm.md#11-states)).
 
 ### 6.2 Allowed Client Messages per State
 
-| Client sends | Socket not yet registered | `WAITING_FOR_PLAYERS` (in lobby) | `PLAYER_TURN` (game running) | `GAME_OVER` (between games) |
-|---|---|---|---|---|
-| `CONNECT` | Register, or `INVALID_NAME` / `NAME_TAKEN` / `ROOM_FULL` | `UNEXPECTED_MESSAGE` | `UNEXPECTED_MESSAGE` | `UNEXPECTED_MESSAGE` |
-| `MOVE` | `UNEXPECTED_MESSAGE` | `UNEXPECTED_MESSAGE` | Validate (§5.2) | `UNEXPECTED_MESSAGE` |
-| `DISCONNECT` | Close socket | Remove player; room is empty | **Forfeit** (§7) | Remove player; cancel the next game; opponent goes back to the lobby |
+| Client sends | Socket not yet registered | `WAITING_FOR_PLAYERS` (in lobby) | `PLAYER_TURN` (game running) | `WAITING_FOR_RECONNECT` (game paused) | `GAME_OVER` (between games) |
+|---|---|---|---|---|---|
+| `CONNECT` | Register, or `INVALID_NAME` / `NAME_TAKEN` / `ROOM_FULL`. The dropped player's alias **with its session token** rejoins a held seat; without it the reply is `RECONNECT_DENIED` (§7.7). | `UNEXPECTED_MESSAGE` | `UNEXPECTED_MESSAGE` | `UNEXPECTED_MESSAGE` | `UNEXPECTED_MESSAGE` |
+| `MOVE` | `UNEXPECTED_MESSAGE` | `UNEXPECTED_MESSAGE` | Validate (§5.2) | `UNEXPECTED_MESSAGE` (game paused) | `UNEXPECTED_MESSAGE` |
+| `DISCONNECT` | Close socket | Remove player; room is empty | **Forfeit** (§7) | Match abandoned; room is empty | Remove player; cancel the next game; opponent goes back to the lobby |
 
 ### 6.3 Server Send-Order Guarantees
 
@@ -731,7 +803,8 @@ Events are only received in `WAITING_FOR_PLAYERS`, `PLAYER_TURN`, and `GAME_OVER
 2. A game-ending move produces `STATE_UPDATE` (`current_turn: null`) and then `GAME_OVER`, in that order.
 3. After a `WIN`/`DRAW` `GAME_OVER`, the next message from the server is `GAME_START`, sent `NEXT_GAME_DELAY_S` later. The only exception is when the opponent leaves first, in which case it is `LOBBY_WAIT`.
 4. A forfeit produces `GAME_OVER` (`FORFEIT`) and then `LOBBY_WAIT`, sent to the remaining player.
-5. Each event runs to completion before the next one is handled ([FSM §6](fsm_specification.md#6-run-to-completion-rules--race-conditions)), so both players see the same sequence of states.
+5. A drop in the middle of a game produces one paused `STATE_UPDATE` (§4.5.1) to the remaining player. A reconnect then produces `STATE_RESUME` to the rejoining player first and then to the opponent (§4.9).
+6. Each event runs to completion before the next one is handled ([FSM §6](sprint_1_fsm.md#6-run-to-completion-rules--race-conditions)), so both players see the same sequence of states.
 
 ---
 
@@ -742,18 +815,20 @@ Events are only received in `WAITING_FOR_PLAYERS`, `PLAYER_TURN`, and `GAME_OVER
 | # | Trigger | How the server sees it | `forfeit_reason` |
 |---|---|---|---|
 | 1 | Graceful quit | A `DISCONNECT` message arrives | `"DISCONNECT"` |
-| 2 | Orderly TCP close (process exits, socket closed) | `recv()` returns `b""` (FIN) | `"CONNECTION_LOST"` |
-| 3 | Abrupt TCP failure | `recv()`/`sendall()` raises `ConnectionResetError`, `BrokenPipeError`, or another `OSError` (RST) | `"CONNECTION_LOST"` |
+| 2 | Orderly TCP close (process exits, socket closed) | `recv()` returns `b""` (FIN) | `"CONNECTION_LOST"`, but only if the player does not reconnect within `RECONNECT_GRACE_S` (§7.7) |
+| 3 | Abrupt TCP failure (crash, Ctrl-C in the client) | `recv()`/`sendall()` raises `ConnectionResetError`, `BrokenPipeError`, or another `OSError` (RST) | `"CONNECTION_LOST"`, but only if the player does not reconnect within `RECONNECT_GRACE_S` (§7.7) |
 | 4 | Fatal protocol error | Server sends `ERROR` with `fatal: true` (e.g. `FRAME_TOO_LARGE`) and closes the socket | `"CONNECTION_LOST"` |
 | 5 | Silent peer (CML node powered off, link down, client hung) | `TURN_TIMEOUT_S` expires with no accepted `MOVE` from the active player. The server sends `ERROR TURN_TIMEOUT` (fatal). | `"TIMEOUT"` |
 
 Trigger 5 is needed because TCP sends nothing when a host disappears without sending FIN or RST. Without an application-level timer, the server would wait forever for that player's move.
 
+**TCP keepalive (Sprint 5).** The server enables keepalive on every client socket: it probes after 5 s of silence, every 2 s, and gives up after 8 lost probes. If a client process died but its host is up, the first probe is answered with an RST. The drop is then caught within seconds as trigger 3, even if the client's own RST was lost on an impaired link. If the host is gone entirely, the probes time out after about 21 s.
+
 **Graceful vs. abrupt termination.** A *graceful* exit is an application-layer `DISCONNECT` followed by `close()`, which starts the TCP FIN 4-way teardown (trigger 1). A process that exits without sending `DISCONNECT` still produces a FIN (trigger 2). An *abrupt* termination is a crash with unread data, which produces RST (trigger 3), or a network drop such as a powered-off CML node or a cut router link, which produces no packets at all (trigger 5).
 
 **The TCP 0-byte EOF rule.** When the peer closes cleanly, `recv()` does not raise an exception. It returns `b""`. Every receive loop must check `if not data: break`. Without that check the loop spins forever at 100% CPU, because every later `recv()` returns `b""` immediately. On EOF, any partial frame left in the buffer is discarded (§2.4 rule 7).
 
-**Socket exceptions.** `ConnectionResetError` (RST from the peer), `BrokenPipeError` (writing to a socket whose peer has closed), `ConnectionAbortedError`, and `TimeoutError` are all caught in the receive loop and in the send helper. Each one turns into a player departure (forfeit if a game is running) instead of crashing the server:
+**Socket exceptions.** `ConnectionResetError` (RST from the peer), `BrokenPipeError` (writing to a socket whose peer has closed), `ConnectionAbortedError`, and `TimeoutError` are all caught in the receive loop and in the send helper. Each one turns into a player departure instead of crashing the server. If a game is running, the seat is held for a reconnect (§7.7):
 
 ```python
 try:
@@ -766,7 +841,7 @@ except (ConnectionResetError, BrokenPipeError, ConnectionAbortedError, TimeoutEr
     handle_departure(player, "CONNECTION_LOST")   # RST or network drop
 ```
 
-The complete, tested session loop, the socket lifecycle diagram, and the full exception table are in [FSM §5](fsm_specification.md#5-connection-termination--socket-lifecycle).
+The complete, tested session loop, the socket lifecycle diagram, and the full exception table are in [FSM §5](sprint_1_fsm.md#5-connection-termination--socket-lifecycle).
 
 ### 7.2 Server Action by State
 
@@ -776,7 +851,9 @@ When player **P** leaves (for any reason in §7.1) and **Q** is the opponent:
 |---|---|---|---|
 | Socket not yet registered | none | — | unchanged |
 | `WAITING_FOR_PLAYERS` (P alone in lobby) | none | — | `WAITING_FOR_PLAYERS` (empty) |
-| `PLAYER_TURN`: game running, **either player's turn** | `GAME_OVER` `{result: FORFEIT, winner: Q, forfeit_reason, next_game_in_s: null}` and then `LOBBY_WAIT` | Q +1 (shown in that `GAME_OVER`) | `CLEANUP` → `WAITING_FOR_PLAYERS`, with Q as `PLAYER_1` for the next match |
+| `PLAYER_TURN`, P **quit** (`DISCONNECT`) or was closed by a fatal `ERROR` | `GAME_OVER` `{result: FORFEIT, winner: Q, forfeit_reason, next_game_in_s: null}` and then `LOBBY_WAIT` | Q +1 (shown in that `GAME_OVER`) | `CLEANUP` → `WAITING_FOR_PLAYERS`, with Q as `PLAYER_1` for the next match |
+| `PLAYER_TURN`, P's **connection dropped** (FIN, RST, failed send) | Paused `STATE_UPDATE` (§4.5.1). Then `STATE_RESUME` if P rejoins in time, or the forfeit messages of the row above if not. | unchanged while paused | `WAITING_FOR_RECONNECT` (§7.7) |
+| `WAITING_FOR_RECONNECT`, Q leaves too | none (nobody left to tell) | — | `CLEANUP` → `WAITING_FOR_PLAYERS` (empty) |
 | `GAME_OVER` (between games) | `LOBBY_WAIT` only, and the pending next game is canceled. This is **not** a forfeit because the game already ended. | unchanged | `CLEANUP` → `WAITING_FOR_PLAYERS`, with Q as `PLAYER_1` |
 | Server shutdown (any state) | `ERROR SERVER_SHUTDOWN` (fatal) to every registered player, then close | — | terminated |
 
@@ -784,13 +861,15 @@ In every case the server stops sending to P, closes P's socket, and frees P's al
 
 ### 7.3 Graceful Exit Procedure
 
-**Client quitting (e.g. user types `quit` or presses Ctrl-C):**
+**Client quitting (user types `quit`):**
 1. Send `DISCONNECT` (optionally with a `reason`).
 2. Close the socket. Do not wait for a reply. The server sends nothing back to a client that has disconnected.
 
+Since Sprint 5, **Ctrl-C is not a graceful exit**. The client sends no `DISCONNECT` and aborts the connection with a TCP RST (`SO_LINGER` 0), exactly like a crash, so the server holds the game for a reconnect (§7.7).
+
 **Server ending a connection (timeout, shutdown, protocol violation):**
 1. Send `ERROR` with `fatal: true` and the matching `code`, using `sendall()`.
-2. Call `sock.shutdown(socket.SHUT_RDWR)`. This sends FIN after the final message, so the client can read it before it sees EOF. It also wakes the server's own blocked `recv()` on that socket, so the session loop closes the socket through its normal cleanup ([FSM §5.4](fsm_specification.md#54-socket-lifecycle-diagram)).
+2. Call `sock.shutdown(socket.SHUT_RDWR)`. This sends FIN after the final message, so the client can read it before it sees EOF. It also wakes the server's own blocked `recv()` on that socket, so the session loop closes the socket through its normal cleanup ([FSM §5.4](sprint_1_fsm.md#54-socket-lifecycle-diagram)).
 
 **Rule:** the server never closes a registered player's socket without first sending a fatal `ERROR` explaining why, unless that player has already disconnected.
 
@@ -800,16 +879,26 @@ In every case the server stops sending to P, closes P's socket, and frees P's al
 |---|---|---|---|
 | `TURN_TIMEOUT_S` (60 s) | When a `STATE_UPDATE` names a player in `current_turn` | Reset only by an **accepted** `MOVE`. Rejected moves do not reset it. | Server sends `ERROR TURN_TIMEOUT` (fatal) to the active player and closes their socket. The opponent gets `GAME_OVER FORFEIT (TIMEOUT)` and then `LOBBY_WAIT`. |
 | `NEXT_GAME_DELAY_S` (5 s) | When a `WIN`/`DRAW` `GAME_OVER` is sent | Canceled if either player leaves | Server sends `GAME_START` (`game_number` + 1, `first_turn` switched to the other player) to each player, then `STATE_UPDATE` to both. |
+| `RECONNECT_GRACE_S` (60 s) | When a player's connection drops mid-game (the turn timer is stopped) | Canceled by the dropped player's reconnect, or if the opponent leaves too | The dropped player forfeits: the opponent gets `GAME_OVER FORFEIT (CONNECTION_LOST)` and then `LOBBY_WAIT`. |
 
 `turn_timeout_s` is sent in `GAME_START`, and `next_game_in_s` in `GAME_OVER`, so clients can show countdowns. A `turn_timeout_s` of `0` turns the turn timer off (useful for debugging). A player who walks away between games is handled by the turn timer once the next game starts, so no separate idle timer is needed.
 
 ### 7.5 Concurrency & Races
 
-Events are processed one at a time, to completion. Races such as a winning move arriving together with a disconnect, or a disconnect arriving as the next-game timer fires, are resolved in [FSM §6](fsm_specification.md#6-run-to-completion-rules--race-conditions). One protocol-level consequence: if P's process dies in the middle of a `MOVE` (some bytes received, no `\n`), the partial frame is discarded (§2.4 rule 7). Only complete frames are ever acted on.
+Events are processed one at a time, to completion. Races such as a winning move arriving together with a disconnect, or a disconnect arriving as the next-game timer fires, are resolved in [FSM §6](sprint_1_fsm.md#6-run-to-completion-rules--race-conditions). One protocol-level consequence: if P's process dies in the middle of a `MOVE` (some bytes received, no `\n`), the partial frame is discarded (§2.4 rule 7). Only complete frames are ever acted on.
 
 ### 7.6 Client-Side Handling of Server Loss
 
-If the client's `recv()` returns `b""` or raises `ConnectionResetError`, the client tells the user "Connection to server lost" and exits cleanly. If a fatal `ERROR` came first, it shows that message instead. It does not attempt any game logic locally. Clients need no timers of their own.
+If the client's `recv()` returns `b""` or raises `ConnectionResetError`, the client tells the user "Connection to server lost" and exits cleanly. It adds that running the client again with the same name within `RECONNECT_GRACE_S` rejoins the game. If a fatal `ERROR` came first, it shows that message instead. It does not attempt any game logic locally. Clients need no timers of their own.
+
+### 7.7 Stateful Reconnection (Sprint 5)
+
+1. **State preservation.** If a registered player's connection drops while a game is running (`PLAYER_TURN`) without a `DISCONNECT` (§7.1 triggers 2–3, or a failed send), the server does **not** end the game or delete the room. It marks the player `TEMPORARILY_DISCONNECTED`, keeps the board, scores, turn, and move count in memory, stops the turn timer, and starts a `RECONNECT_GRACE_S` timer. The opponent receives the paused `STATE_UPDATE` (§4.5.1). While paused, `MOVE` gets `UNEXPECTED_MESSAGE`.
+2. **Re-connection handshake (authenticated).** The player runs the client again and sends `CONNECT` with the **same alias and the same `session_token`** on the new connection. The client reads the token from its local session file. The server checks the token against the one bound to the seat at registration, using a constant-time comparison. Only then does it attach the new socket to the held seat and cancel the grace timer. A missing or wrong token gets `RECONNECT_DENIED` (fatal) and leaves the seat held, so another client cannot hijack a dropped player's game. Any other alias gets `ROOM_FULL` (fatal).
+3. **Resumption.** The server sends `STATE_RESUME` (§4.9) to the rejoining player and then to the opponent, restarts the turn timer, and play continues from the same board, scores, and turn.
+4. **Grace period over.** If no reconnect arrives within `RECONNECT_GRACE_S`, the dropped player forfeits with `forfeit_reason: "CONNECTION_LOST"`, as in §7.2.
+5. **Stale connection.** If the server has not yet noticed the drop (for example, the RST was lost on a lossy link and no keepalive probe has gone out yet) and the same alias connects again **with the seat's session token** while a game is running, the old connection is treated as dropped and the new one is attached at once (pause and resume in one step). Without the token the request is just a third client: `ROOM_FULL`.
+6. **What is not a drop.** `DISCONNECT` (the user typed `quit`) and a server-initiated fatal `ERROR` still end the game immediately (§7.2).
 
 ---
 
@@ -1028,6 +1117,22 @@ S → C1     {"msg_type":"LOBBY_WAIT","player_id":"SERVER","payload":{"players_c
 
 No `GAME_OVER` is sent and the scores do not change, because game 1 had already ended and game 2 never started.
 
+**F. Drop and reconnect (Sprint 5, §7.7).** Bob registered at the start of the match with the session token `4f1c9a2e…` (the token wire form in §4.1). It is Bob's turn after Alice's move 3, and Bob's client is killed with Ctrl-C. Bob runs the client again 15 s later as `C3`, and it sends the same token from its session file:
+
+```
+           [C2 aborts the connection with a TCP RST; server recv() raises ConnectionResetError]
+           [server: Bob is TEMPORARILY_DISCONNECTED, game kept in memory, 60 s grace timer started]
+S → C1     {"msg_type":"STATE_UPDATE","player_id":"SERVER","payload":{"board":[["X","O","-"],["-","X","-"],["-","-","-"]],"current_turn":"Bob","move_number":3,"last_move":{"player_id":"Alice","symbol":"X","row":1,"col":1},"scores":{"Alice":0,"Bob":0},"draws":0,"waiting_for":"Bob","reconnect_in_s":60,"message":"Bob disconnected. Waiting for reconnect..."},"timestamp":1727000026}
+C3 → S     {"msg_type":"CONNECT","player_id":"Bob","payload":{"session_token":"4f1c9a2e7b3d5068e9a1c2b3d4e5f607"},"timestamp":1727000040}
+           [server: alias and session token match the held seat; re-attach C3]
+S → C3     {"msg_type":"STATE_RESUME","player_id":"SERVER","payload":{"game_number":1,"your_role":"PLAYER_2","players":{"PLAYER_1":{"player_id":"Alice","symbol":"X"},"PLAYER_2":{"player_id":"Bob","symbol":"O"}},"board":[["X","O","-"],["-","X","-"],["-","-","-"]],"current_turn":"Bob","move_number":3,"last_move":{"player_id":"Alice","symbol":"X","row":1,"col":1},"scores":{"Alice":0,"Bob":0},"draws":0,"turn_timeout_s":60,"resumed_player":"Bob","message":"Bob reconnected. Game 1 resumes."},"timestamp":1727000041}
+S → C1     {"msg_type":"STATE_RESUME","player_id":"SERVER","payload":{"game_number":1,"your_role":"PLAYER_1","players":{"PLAYER_1":{"player_id":"Alice","symbol":"X"},"PLAYER_2":{"player_id":"Bob","symbol":"O"}},"board":[["X","O","-"],["-","X","-"],["-","-","-"]],"current_turn":"Bob","move_number":3,"last_move":{"player_id":"Alice","symbol":"X","row":1,"col":1},"scores":{"Alice":0,"Bob":0},"draws":0,"turn_timeout_s":60,"resumed_player":"Bob","message":"Bob reconnected. Game 1 resumes."},"timestamp":1727000041}
+C3 → S     {"msg_type":"MOVE","player_id":"Bob","payload":{"row":2,"col":2},"timestamp":1727000045}
+S → C1,C3  {"msg_type":"STATE_UPDATE","player_id":"SERVER","payload":{"board":[["X","O","-"],["-","X","-"],["-","-","O"]],"current_turn":"Alice","move_number":4,"last_move":{"player_id":"Bob","symbol":"O","row":2,"col":2},"scores":{"Alice":0,"Bob":0},"draws":0},"timestamp":1727000045}
+```
+
+If Bob had not come back within 60 s, C1 would instead have received `GAME_OVER` (`FORFEIT`, `forfeit_reason: "CONNECTION_LOST"`) and then `LOBBY_WAIT`, as in scenario B. A `CONNECT` as `"Bob"` with any other token, or with none, would have received `ERROR RECONNECT_DENIED` (fatal) while the seat stayed held.
+
 **E. Server shutdown:**
 
 ```
@@ -1040,7 +1145,7 @@ S → C2     {"msg_type":"ERROR","player_id":"SERVER","payload":{"code":"SERVER_
 
 ## 9. AI Prompting & Constraint Strategy (summary)
 
-How AI coding tools are prompted and constrained to implement this blueprint exactly is documented in **[`ai_prompts.md`](ai_prompts.md)**. It contains:
+How AI coding tools are prompted and constrained to implement this blueprint exactly is documented in **[`docs/ai_prompts.md`](docs/ai_prompts.md)**. It contains:
 
 - the **system prompt**, including a schema card of every message's exact fields, types, and key order;
 - **task prompts** with fixed function signatures for the parser and serialization functions (`protocol.py`), tests, server, and client;
@@ -1057,3 +1162,4 @@ How AI coding tools are prompted and constrained to implement this blueprint exa
 | 1.1 | 2026-10-04 | Aligned the message set with the required eight message types. `GAME_START` now assigns roles (`PLAYER_1` / `PLAYER_2`). `STATE_UPDATE` now carries `scores` and `draws`. `DISCONNECT` is Client → Server only; server-initiated closes use fatal `ERROR` codes (`TURN_TIMEOUT`, `SERVER_SHUTDOWN`). `REMATCH` was removed: the next game starts automatically after `NEXT_GAME_DELAY_S`, and `GAME_OVER.rematch_allowed` was replaced by `next_game_in_s`. |
 | 1.2 | 2026-10-04 | Mapped the document to the Sprint 1 instructions with a requirements traceability table. §2 renamed to *Transport Layer & Packet Framing Mechanism*, with a transport/serialization summary, the reasons for choosing Option A, and explicit coalescing and fragmentation handling. **Wire change:** empty board cells are now `"-"` instead of `""`. Added newline-in-alias safeguards (§2.5) with wire examples (§8.6), the FSM transition table (§6.2), and AI implementation constraints (§9). |
 | 1.2 | 2026-10-04 | Documentation split into the three Sprint 1 deliverables (protocol unchanged). FSM diagrams, transition table, and termination handling moved to `fsm_specification.md`; §6 is now a summary that keeps the client-observable rules. AI strategy moved to `ai_prompts.md`; §9 is now a summary. §7.3 now uses `shutdown(SHUT_RDWR)`. |
+| 1.3 | 2026-12-06 | **Sprint 5: stateful reconnection.** Reconnects are authenticated with the optional `CONNECT.session_token` (§4.1) and the new fatal error `RECONNECT_DENIED`; the server uses TCP keepalive to notice dead clients (§7.1). New `STATE_RESUME` message (§4.9) and paused `STATE_UPDATE` form (§4.5.1); new constant `RECONNECT_GRACE_S`; an abrupt drop mid-game now holds the seat instead of forfeiting (§7.1, §7.2, §7.4, §7.7, §6.2 `WAITING_FOR_RECONNECT`); Ctrl-C in the client is an abrupt drop, `quit` stays a graceful exit (§7.3); wire example 8.7 F. File renamed to `sprint_1_protocol.md` for the final package. |

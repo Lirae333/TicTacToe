@@ -16,21 +16,23 @@ Link **EL-R1 Gi0/3 ↔ EL-Server eth0** (Subnet C). Every client–server game m
 
 ### 2. Wireshark Link Degradation Analysis
 
-#### TCP Retransmissions (`tcp.analysis.retransmission`)
+`sprint_5_degraded_network.pcap` was captured on the same link during four games, including the reconnect test: 493 packets, 18 TCP retransmissions, 6 duplicate ACKs, and 86 of the 89 measured ACK round-trip times above 90 ms (median 110 ms).
 
-![Wireshark filtered on tcp.analysis.retransmission](docs/images/sprint5/fig02_retransmissions.png)
+#### TCP Retransmissions and Retransmission Timeouts (`tcp.analysis.retransmission`)
 
-#### TCP Duplicate ACKs (`tcp.analysis.duplicate_ack`) and Out-of-Order Delivery
+![Wireshark filtered on tcp.analysis.retransmission: 18 retransmitted segments; frame 21 was resent after a 660 ms retransmission timeout](docs/images/sprint5/fig02_retransmissions.png)
 
-![Wireshark filtered on duplicate ACKs and out-of-order segments](docs/images/sprint5/fig03_dup_acks.png)
+#### TCP Duplicate ACKs (`tcp.analysis.duplicate_ack`)
 
-#### Timeouts and RTT Delays (`tcp.analysis.ack_rtt`)
+![Wireshark filtered on tcp.analysis.duplicate_ack: 6 duplicate ACKs; frame 53 duplicates the ACK in frame 43](docs/images/sprint5/fig03_dup_acks.png)
 
-![Wireshark showing ACK round-trip times of 100 ms or more](docs/images/sprint5/fig04_rtt_delay.png)
+#### RTT Delays (`tcp.analysis.ack_rtt > 0.09`)
+
+![Wireshark filtered on tcp.analysis.ack_rtt > 0.09: frame 18 acknowledges frame 17 after 120 ms; initial RTT 199 ms](docs/images/sprint5/fig04_rtt_delay.png)
 
 ### 3. Stateful Reconnection Console Logs
 
-Client 1 (Alice) was terminated with Ctrl-C in the middle of a game. The client aborts the TCP connection with a reset, like a crash. Then Client 1 was started again with the same name. It presented the secret session token saved by its first run, so the server re-attached it to the held seat. A client without that token is refused with `RECONNECT_DENIED`, so a dropped player's game cannot be hijacked.
+Client 1 (Alice) was terminated with Ctrl-C during game 4 (Bob to move, score 2–1). The client aborts the TCP connection with a reset, like a crash. Client 1 was then started again with the same name and presented the session token saved by its first run, so the server re-attached it to the held seat with the board, scores, and turn unchanged. An impostor run in between used the name `ALice`; names are case-sensitive, so it was refused with `ROOM_FULL`. An impostor using the exact name without the token is refused with `RECONNECT_DENIED` (last figure).
 
 #### Server: abrupt disconnect, state held in memory, re-attach
 
@@ -111,7 +113,7 @@ Only the Python standard library is used, so the CML Alpine nodes need nothing b
 - **Tests that read the spec.** The conformance tests take their expected bytes from the blueprint document, so the code and the spec cannot drift apart without a test failing. The new reconnect examples in the blueprint are checked byte for byte the same way.
 - **One lock, no race bugs.** Handling every event as one critical section kept concurrency simple. No race showed up in testing, including a test where both players flood the server with moves at the same time.
 - **The network.** On the CML network (Sprint 4), DHCP, DNS, routing, and NAT worked as designed, and the client finds the server by name. Because TCP retransmits lost segments, the game itself needs no loss handling on the impaired link (Part A).
-- **Reconnection fit cleanly.** Stateful reconnection was one new FSM state with four transitions, plus small changes to how the engine finds the connected players. Reconnects are authenticated with a per-player session token, so the seat cannot be hijacked.
+- **Reconnection fit cleanly.** Stateful reconnection was one new FSM state with four transitions, plus small changes to how the engine finds the connected players. Reconnects are authenticated with a per-player session token, so another client cannot take a dropped player's seat.
 
 **What went wrong (challenges)**
 - **The first CML export missed the router configuration.** The Sprint 4 export had `configuration: []` because the router config was never extracted (NODES → EXTRACT CONFIGS) before downloading. The export had to be redone.
@@ -125,6 +127,7 @@ Only the Python standard library is used, so the CML Alpine nodes need nothing b
 **Lessons learned and future improvements**
 - **Plan for failure early.** Writing the disconnect behavior into the FSM from Sprint 1 made the Sprint 5 changes small.
 - **Reconnection is a security feature too.** The first reconnect design identified a returning player by alias only, which would let anyone who knows a dropped player's name take the seat. Binding each seat to a random session token that the client keeps locally, and checking it in constant time, closed that hole without changing any server-to-client message.
+- **Encrypt the traffic.** The session token travels in cleartext like every other frame. It stops another player from taking a seat, but not someone who can capture the traffic, as the Part A capture does. TLS (Python's `ssl` module) would fix that.
 - **Detect hung clients.** TCP keepalive now detects a dead client or host within seconds. A client process that hangs while its host keeps answering keepalives would still only be caught by the 60 s turn timer; application-level heartbeats would catch that too.
 - **Scale and persistence.** Several rooms would justify a `selectors` or `asyncio` design. Persisting the room to disk would let a game survive a server restart, not only a client drop.
 - **Smoother client.** The client could reconnect automatically instead of the player re-running it.
